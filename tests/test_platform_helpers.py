@@ -106,11 +106,49 @@ class PartitionDiscoveryTest(unittest.TestCase):
 class MountUnmountTest(unittest.TestCase):
     def test_mount_device_success(self):
         with tempfile.TemporaryDirectory() as mb:
-            with mock.patch.object(um, "MOUNT_BASE", mb), \
+            with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": ""}), \
+                 mock.patch.object(um, "MOUNT_BASE", mb), \
                  mock.patch.object(um.subprocess, "run", return_value=_cp()) as run:
                 mp = um._mount_device("sda1")
             self.assertEqual(mp, os.path.join(mb, "sda1"))
+            self.assertEqual(run.call_args_list[0].args[0], ["mount", "/dev/sda1", mp])
             run.assert_called_once()
+
+    def test_mount_vfat_applies_configured_file_time_offset(self):
+        for minutes in (420, -210, 0):
+            with self.subTest(minutes=minutes), tempfile.TemporaryDirectory() as mb:
+                target = os.path.join(mb, "sda1")
+                with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": str(minutes)}), \
+                     mock.patch.object(um, "MOUNT_BASE", mb), \
+                     mock.patch.object(um, "_find_existing_mount", return_value=None), \
+                     mock.patch.object(um.subprocess, "run", side_effect=[_cp("vfat\n"), _cp()]) as run:
+                    self.assertEqual(um._mount_device("sda1"), target)
+
+                mounts = [call.args[0] for call in run.call_args_list if call.args[0][0] == "mount"]
+                self.assertEqual(mounts, [
+                    ["mount", "-t", "vfat", "-o", f"time_offset={minutes}", "/dev/sda1", target],
+                ])
+
+    def test_invalid_fat_offset_does_not_prevent_mounting(self):
+        for value in ("UTC+7", "1441"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as mb:
+                with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": value}), \
+                     mock.patch.object(um, "MOUNT_BASE", mb), \
+                     mock.patch.object(um.subprocess, "run", return_value=_cp()) as run:
+                    mp = um._mount_device("sda1")
+                self.assertEqual(mp, os.path.join(mb, "sda1"))
+                self.assertEqual([call.args[0] for call in run.call_args_list], [["mount", "/dev/sda1", mp]])
+
+    def test_mount_with_fat_offset_does_not_mount_a_drive_claimed_during_probe(self):
+        with tempfile.TemporaryDirectory() as mb:
+            foreign = os.path.join(mb, "desktop", "sda1")
+            with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": "420"}), \
+                 mock.patch.object(um, "MOUNT_BASE", mb), \
+                 mock.patch.object(um, "_find_existing_mount", return_value=foreign), \
+                 mock.patch.object(um.os.path, "ismount", side_effect=lambda path: path == foreign), \
+                 mock.patch.object(um.subprocess, "run", return_value=_cp("vfat\n")) as run:
+                self.assertIsNone(um._mount_device("sda1"))
+            self.assertEqual([call.args[0][0] for call in run.call_args_list], ["blkid"])
 
     def test_mount_device_falls_back_to_blkid_fstype(self):
         with tempfile.TemporaryDirectory() as mb:
@@ -118,22 +156,30 @@ class MountUnmountTest(unittest.TestCase):
                 if cmd[0] == "mount" and "-t" not in cmd:
                     raise subprocess.CalledProcessError(1, cmd, stderr="wrong fs type")
                 if cmd[0] == "blkid":
-                    return _cp("vfat\n")
+                    return _cp("exfat\n")
                 if cmd[0] == "mount" and "-t" in cmd:
                     return _cp()
                 raise AssertionError(f"unexpected command {cmd}")
 
-            with mock.patch.object(um, "MOUNT_BASE", mb), \
-                 mock.patch.object(um.subprocess, "run", side_effect=fake_run):
+            with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": "420"}), \
+                 mock.patch.object(um, "MOUNT_BASE", mb), \
+                 mock.patch.object(um, "_find_existing_mount", return_value=None), \
+                 mock.patch.object(um.subprocess, "run", side_effect=fake_run) as run:
                 mp = um._mount_device("sda1")
             self.assertEqual(mp, os.path.join(mb, "sda1"))
+            mounts = [call.args[0] for call in run.call_args_list if call.args[0][0] == "mount"]
+            self.assertEqual(mounts, [
+                ["mount", "/dev/sda1", mp],
+                ["mount", "-t", "exfat", "/dev/sda1", mp],
+            ])
 
     def test_mount_device_total_failure_returns_none(self):
         with tempfile.TemporaryDirectory() as mb:
             def fake_run(cmd, **kwargs):
                 raise subprocess.CalledProcessError(1, cmd, stderr="no medium found")
 
-            with mock.patch.object(um, "MOUNT_BASE", mb), \
+            with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": ""}), \
+                 mock.patch.object(um, "MOUNT_BASE", mb), \
                  mock.patch.object(um.subprocess, "run", side_effect=fake_run):
                 self.assertIsNone(um._mount_device("sda1"))
 
