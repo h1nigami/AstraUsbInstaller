@@ -773,11 +773,15 @@ def _find_mount_for_path(path):
 
 
 def _get_filesystem_uuid(devpath):
+    return _blkid_value(devpath, "UUID")
+
+
+def _blkid_value(devpath, field):
     if not devpath or not devpath.startswith("/dev/"):
         return None
     try:
         result = subprocess.run(
-            ["blkid", "-o", "value", "-s", "UUID", devpath],
+            ["blkid", "-o", "value", "-s", field, devpath],
             capture_output=True, text=True, check=True, timeout=5
         )
         val = result.stdout.strip()
@@ -1746,27 +1750,48 @@ def _is_own_mount(mountpoint):
 
 
 def _mount_device(devname):
+    devpath = f"/dev/{devname}"
     mountpoint = os.path.join(MOUNT_BASE, devname.replace("/", "_"))
     if os.path.ismount(mountpoint):
         # Already mounted — e.g. the destination disk, which is deliberately
         # kept mounted across backups (see copy_task_linux).
         return mountpoint
+
+    options = []
+    fstype = None
+    offset = os.environ.get("USB_FAT_TIME_OFFSET_MINUTES", "").strip()
+    if offset:
+        try:
+            minutes = int(offset)
+        except ValueError:
+            minutes = None
+        if minutes is None or not -1440 <= minutes <= 1440:
+            _log_once("fat-time-offset",
+                      "USB_FAT_TIME_OFFSET_MINUTES должен быть целым числом от -1440 до 1440")
+        else:
+            fstype = _blkid_value(devpath, "TYPE")
+            # Пока blkid читал диск, его могла смонтировать система.
+            existing = _find_existing_mount(devname)
+            if existing and os.path.ismount(existing):
+                return mountpoint if existing == mountpoint else None
+            if fstype == "vfat":
+                options = ["-t", "vfat", "-o", f"time_offset={minutes}"]
+
     os.makedirs(mountpoint, exist_ok=True)
     try:
-        subprocess.run(["mount", f"/dev/{devname}", mountpoint], check=True, capture_output=True, text=True)
+        subprocess.run(["mount", *options, devpath, mountpoint], check=True, capture_output=True, text=True)
         return mountpoint
     except subprocess.CalledProcessError as e:
         detail = e.stderr.strip()
-        try:
-            blk = subprocess.run(["blkid", "-o", "value", "-s", "TYPE", f"/dev/{devname}"],
-                                  capture_output=True, text=True, check=True, timeout=5)
-            fstype = blk.stdout.strip()
+        if not options:
+            fstype = fstype or _blkid_value(devpath, "TYPE")
             if fstype:
-                subprocess.run(["mount", "-t", fstype, f"/dev/{devname}", mountpoint],
-                                check=True, capture_output=True, text=True)
-                return mountpoint
-        except (OSError, subprocess.SubprocessError):
-            pass
+                try:
+                    subprocess.run(["mount", "-t", fstype, devpath, mountpoint],
+                                    check=True, capture_output=True, text=True)
+                    return mountpoint
+                except (OSError, subprocess.SubprocessError):
+                    pass
         print(f"Ошибка монтирования /dev/{devname}: {detail}", flush=True)
         return None
 
