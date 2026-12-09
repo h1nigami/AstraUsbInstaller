@@ -833,20 +833,22 @@ def remember_configured_dest(dest_base, update_path=False):
     return update_config(updates, remove_keys=_DEST_CFG_KEYS)
 
 
-def _dest_device_matches(src, cfg):
+def _dest_device_matches(src, cfg, *, unknown_identity_matches=False):
     if not src or not src.startswith("/dev/"):
         return False
 
     want_uuid = cfg.get(_DEST_CFG_UUID)
     if want_uuid:
-        return _get_filesystem_uuid(src) == want_uuid
+        fs_uuid = _get_filesystem_uuid(src)
+        return fs_uuid == want_uuid or (fs_uuid is None and unknown_identity_matches)
 
     want_serial = cfg.get(_DEST_CFG_SERIAL)
     if not want_serial:
         return False
 
     devname = os.path.basename(os.path.realpath(src))
-    return _get_device_serial_linux(devname) == want_serial
+    serial = _get_device_serial_linux(devname)
+    return serial == want_serial or (serial is None and unknown_identity_matches)
 
 
 def _resolve_configured_dest(cfg):
@@ -1046,7 +1048,11 @@ def dest_available():
 
 def _is_dest_path(mountpoint):
     """True when the backup destination lives on (or is) this mountpoint."""
-    dest = os.path.realpath(get_dest_base())
+    return _path_on_mount(get_dest_base(), mountpoint)
+
+
+def _path_on_mount(path, mountpoint):
+    dest = os.path.realpath(path)
     mp = os.path.realpath(mountpoint)
     return dest == mp or dest.startswith(mp + os.sep)
 
@@ -1749,6 +1755,34 @@ def _is_own_mount(mountpoint):
     return mp == base or mp.startswith(base + os.sep)
 
 
+def _may_be_archive_device(devpath, mountpoint):
+    cfg = _load_config()
+    dest = cfg.get("backup_dest") or os.environ.get("USB_BACKUP_DEST")
+    if cfg.get("_config_unreadable") or _path_on_mount(dest or DEST_BASE, mountpoint):
+        return True
+    if cfg.get(_DEST_CFG_UUID) or cfg.get(_DEST_CFG_SERIAL):
+        return _dest_device_matches(devpath, cfg, unknown_identity_matches=True)
+    # Старый конфиг мог хранить только путь. Пока архив недоступен, назначение диска неизвестно.
+    return bool(dest and not _archive_path_allowed(dest))
+
+
+def _fat_time_offset_minutes(setting):
+    if setting == "auto":
+        offset = datetime.now().astimezone().utcoffset()
+        return int(offset.total_seconds() / 60)
+    if setting in ("", "off"):
+        return None
+    try:
+        minutes = int(setting)
+        if -1440 <= minutes <= 1440:
+            return minutes
+    except ValueError:
+        pass
+    _log_once("fat-time-offset",
+              "USB_FAT_TIME_OFFSET_MINUTES: укажите auto, off или целое число от -1440 до 1440")
+    return None
+
+
 def _mount_device(devname):
     devpath = f"/dev/{devname}"
     mountpoint = os.path.join(MOUNT_BASE, devname.replace("/", "_"))
@@ -1759,41 +1793,48 @@ def _mount_device(devname):
 
     options = []
     fstype = None
-    offset = os.environ.get("USB_FAT_TIME_OFFSET_MINUTES", "").strip()
-    if offset:
-        try:
-            minutes = int(offset)
-        except ValueError:
-            minutes = None
-        if minutes is None or not -1440 <= minutes <= 1440:
-            _log_once("fat-time-offset",
-                      "USB_FAT_TIME_OFFSET_MINUTES должен быть целым числом от -1440 до 1440")
-        else:
-            fstype = _blkid_value(devpath, "TYPE")
-            # Пока blkid читал диск, его могла смонтировать система.
-            existing = _find_existing_mount(devname)
-            if existing and os.path.ismount(existing):
-                return mountpoint if existing == mountpoint else None
-            if fstype == "vfat":
-                options = ["-t", "vfat", "-o", f"time_offset={minutes}"]
+    setting = os.environ.get("USB_FAT_TIME_OFFSET_MINUTES", "auto").strip()
+    automatic = setting == "auto"
+    minutes = _fat_time_offset_minutes(setting)
+    if minutes is not None:
+        fstype = _blkid_value(devpath, "TYPE")
+        if fstype == "vfat" and (not automatic or not _may_be_archive_device(devpath, mountpoint)):
+            options = ["-t", "vfat", "-o", f"time_offset={minutes}"]
+        # Пока определяли тип и назначение диска, его могла смонтировать система.
+        existing = _find_existing_mount(devname)
+        if existing and os.path.ismount(existing):
+            return mountpoint if existing == mountpoint else None
 
     os.makedirs(mountpoint, exist_ok=True)
-    try:
-        subprocess.run(["mount", *options, devpath, mountpoint], check=True, capture_output=True, text=True)
-        return mountpoint
-    except subprocess.CalledProcessError as e:
-        detail = e.stderr.strip()
-        if not options:
-            fstype = fstype or _blkid_value(devpath, "TYPE")
-            if fstype:
-                try:
-                    subprocess.run(["mount", "-t", fstype, devpath, mountpoint],
-                                    check=True, capture_output=True, text=True)
-                    return mountpoint
-                except (OSError, subprocess.SubprocessError):
-                    pass
-        print(f"Ошибка монтирования /dev/{devname}: {detail}", flush=True)
-        return None
+    attempts = [options, []] if automatic and options else [options]
+    for args in attempts:
+        try:
+            subprocess.run(["mount", *args, devpath, mountpoint], check=True, capture_output=True, text=True)
+            return mountpoint
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or "").strip()
+            if args and automatic:
+                _log_once(("fat-time-offset", devpath),
+                          f"{devpath}: монтирование с поправкой FAT не удалось ({detail}), повтор без поправки")
+                existing = _find_existing_mount(devname)
+                if existing and os.path.ismount(existing):
+                    return mountpoint if existing == mountpoint else None
+
+    if not options or automatic:
+        fstype = fstype or _blkid_value(devpath, "TYPE")
+        if fstype:
+            if minutes is not None:
+                existing = _find_existing_mount(devname)
+                if existing and os.path.ismount(existing):
+                    return mountpoint if existing == mountpoint else None
+            try:
+                subprocess.run(["mount", "-t", fstype, devpath, mountpoint],
+                               check=True, capture_output=True, text=True)
+                return mountpoint
+            except (OSError, subprocess.SubprocessError):
+                pass
+    print(f"Ошибка монтирования /dev/{devname}: {detail}", flush=True)
+    return None
 
 
 def _mount_source(mountpoint):

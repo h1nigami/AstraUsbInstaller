@@ -7,6 +7,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -104,6 +105,94 @@ class PartitionDiscoveryTest(unittest.TestCase):
 
 
 class MountUnmountTest(unittest.TestCase):
+    def test_mount_vfat_uses_station_timezone_by_default(self):
+        for minutes in (300, 420, -210, 0):
+            with self.subTest(minutes=minutes), tempfile.TemporaryDirectory() as mb:
+                now = datetime(2026, 12, 9, 12, tzinfo=timezone(timedelta(minutes=minutes)))
+                with mock.patch.dict(os.environ), \
+                     mock.patch.object(um, "datetime") as clock, \
+                     mock.patch.object(um, "MOUNT_BASE", mb), \
+                     mock.patch.object(um, "_load_config", return_value={}), \
+                     mock.patch.object(um, "_find_existing_mount", return_value=None), \
+                     mock.patch.object(um.subprocess, "run", side_effect=[_cp("vfat\n"), _cp()]) as run:
+                    os.environ.pop("USB_FAT_TIME_OFFSET_MINUTES", None)
+                    clock.now.return_value.astimezone.return_value = now
+                    target = um._mount_device("sda1")
+
+                self.assertEqual(target, os.path.join(mb, "sda1"))
+                self.assertEqual(run.call_args.args[0], [
+                    "mount", "-t", "vfat", "-o", f"time_offset={minutes}", "/dev/sda1", target,
+                ])
+
+    def test_mount_does_not_change_archive_time_by_default(self):
+        for protection in ("uuid", "uuid_unreadable", "path", "unreadable", "legacy_unavailable"):
+            with self.subTest(protection=protection), tempfile.TemporaryDirectory() as mb:
+                target = os.path.join(mb, "sda1")
+                cfg = {
+                    "uuid": {"backup_dest": "/media/archive", "backup_fs_uuid": "1234-ABCD"},
+                    "uuid_unreadable": {"backup_dest": "/media/archive", "backup_fs_uuid": "1234-ABCD"},
+                    "path": {"backup_dest": os.path.join(target, "archive")},
+                    "unreadable": {"_config_unreadable": True},
+                    "legacy_unavailable": {"backup_dest": os.path.join(mb, "other", "archive")},
+                }[protection]
+                outputs = [_cp("vfat\n")]
+                if protection == "uuid":
+                    outputs.append(_cp("1234-ABCD\n"))
+                elif protection == "uuid_unreadable":
+                    outputs.append(_cp())
+                outputs.append(_cp())
+                with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": "auto"}), \
+                     mock.patch.object(um, "MOUNT_BASE", mb), \
+                     mock.patch.object(um, "_load_config", return_value=cfg), \
+                     mock.patch.object(um, "_archive_path_allowed", return_value=False), \
+                     mock.patch.object(um, "_find_existing_mount", return_value=None), \
+                     mock.patch.object(um.subprocess, "run", side_effect=outputs) as run:
+                    self.assertEqual(um._mount_device("sda1"), target)
+
+                mounts = [call.args[0] for call in run.call_args_list if call.args[0][0] == "mount"]
+                self.assertEqual(mounts, [["mount", "/dev/sda1", target]])
+                self.assertEqual(run.call_count, len(outputs))
+
+    def test_auto_mode_retries_plain_mount_if_offset_is_rejected(self):
+        with tempfile.TemporaryDirectory() as mb:
+            target = os.path.join(mb, "sda1")
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "blkid":
+                    return _cp("vfat\n")
+                if "-o" in cmd:
+                    raise subprocess.CalledProcessError(32, cmd, stderr="unknown mount option")
+                return _cp()
+
+            with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": "auto"}), \
+                 mock.patch.object(um, "MOUNT_BASE", mb), \
+                 mock.patch.object(um, "_load_config", return_value={}), \
+                 mock.patch.object(um, "_find_existing_mount", return_value=None), \
+                 mock.patch.object(um.subprocess, "run", side_effect=fake_run) as run:
+                self.assertEqual(um._mount_device("sda1"), target)
+
+            mounts = [call.args[0] for call in run.call_args_list if call.args[0][0] == "mount"]
+            self.assertEqual(len(mounts), 2)
+            self.assertIn("-o", mounts[0])
+            self.assertEqual(mounts[1], ["mount", "/dev/sda1", target])
+
+    def test_auto_mode_does_not_retry_on_a_drive_claimed_after_plain_mount(self):
+        with tempfile.TemporaryDirectory() as mb:
+            foreign = os.path.join(mb, "desktop", "sda1")
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "blkid":
+                    return _cp("vfat\n")
+                raise subprocess.CalledProcessError(32, cmd, stderr="mount failed")
+
+            with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": "auto"}), \
+                 mock.patch.object(um, "MOUNT_BASE", mb), \
+                 mock.patch.object(um, "_load_config", return_value={}), \
+                 mock.patch.object(um, "_find_existing_mount", side_effect=[None, None, foreign]), \
+                 mock.patch.object(um.os.path, "ismount", side_effect=lambda path: path == foreign), \
+                 mock.patch.object(um.subprocess, "run", side_effect=fake_run) as run:
+                self.assertIsNone(um._mount_device("sda1"))
+
+            self.assertEqual([call.args[0][0] for call in run.call_args_list], ["blkid", "mount", "mount"])
+
     def test_mount_device_success(self):
         with tempfile.TemporaryDirectory() as mb:
             with mock.patch.dict(os.environ, {"USB_FAT_TIME_OFFSET_MINUTES": ""}), \
