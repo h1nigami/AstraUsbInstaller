@@ -679,8 +679,9 @@ def _load_config(path=None):
         for key in ("lock_timeout_minutes", "auto_cleanup_days"):
             if key in data and (type(data[key]) is not int or data[key] < 0):
                 raise ValueError(f"неверный {key}")
-        if "auto_cleanup_enabled" in data and type(data["auto_cleanup_enabled"]) is not bool:
-            raise ValueError("неверный auto_cleanup_enabled")
+        for key in ("auto_cleanup_enabled", "cyclic_enabled"):
+            if key in data and type(data[key]) is not bool:
+                raise ValueError(f"неверный {key}")
         for key in ("backup_dest", *_DEST_CFG_KEYS):
             if key in data and not isinstance(data[key], str):
                 raise ValueError(f"неверный {key}")
@@ -1892,8 +1893,114 @@ def _cleanup_dead_mounts():
             _unmount(target)
 
 
+# --- Циклическая запись: вытеснение самых старых видео при нехватке места -----
+
+# Свободное место, которое цикличная запись оставляет на диске архива сверх
+# размера копируемого файла.
+CYCLIC_RESERVE_BYTES = int(os.environ.get("USB_CYCLIC_RESERVE_MB", "200")) * 1024 * 1024
+_reclaim_lock = threading.Lock()
+# Пути внутри архива («DeviceN/...»), которые активные сеансы копируют или уже
+# засчитали сохранёнными. Их вытеснение оставило бы файл только на карте, а
+# _delete_source_videos удалил бы и его. Защита по ctime не годится: в exFAT и
+# FAT его нет на диске, а chown после каждого сеанса его сдвигает.
+_cyclic_protected = {}
+
+
+def _cyclic_enabled():
+    cfg = _load_config()
+    return bool(cfg.get("cyclic_enabled")) and not cfg.get("_config_unreadable")
+
+
+def _archive_key(path):
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _protect(protected, path):
+    """Запретить вытеснять ``path`` (относительно корня архива), пока жив сеанс."""
+    key = _archive_key(path)
+    with _reclaim_lock:
+        if key not in protected:
+            protected.add(key)
+            _cyclic_protected[key] = _cyclic_protected.get(key, 0) + 1
+
+
+def release_protected(protected):
+    with _reclaim_lock:
+        for key in protected:
+            _cyclic_protected[key] -= 1
+            if not _cyclic_protected[key]:
+                del _cyclic_protected[key]
+        protected.clear()
+
+
+def reclaim_space(archive_root, need):
+    """Удалить самые старые видео всего архива, пока не освободится ``need`` байт.
+
+    Файлы активных сеансов (``_cyclic_protected``) не трогает. Возвращает True,
+    если места хватает.
+    """
+    try:
+        if shutil.disk_usage(archive_root).free >= need:
+            return True
+        with _reclaim_lock:
+            free = shutil.disk_usage(archive_root).free
+            if free >= need:
+                return True
+            # ponytail: освобождаем с запасом, чтобы следующие файлы не обходили
+            # архив заново; если и так медленно — кешировать список кандидатов.
+            target = need + CYCLIC_RESERVE_BYTES
+            archive_device = os.stat(archive_root).st_dev
+            candidates = []
+            for path in _device_archive_paths(archive_root):
+                for root, _dirs, files in os.walk(path):
+                    for name in files:
+                        if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+                            continue
+                        fp = os.path.join(root, name)
+                        try:
+                            info = os.stat(fp, follow_symlinks=False)
+                        except OSError:
+                            continue  # файл удалили во время обхода
+                        if (stat.S_ISREG(info.st_mode) and info.st_dev == archive_device
+                                and _archive_key(os.path.relpath(fp, archive_root)) not in _cyclic_protected):
+                            candidates.append((info.st_mtime, fp, info.st_size))
+            candidates.sort()
+            freed = removed = 0
+            for _mtime, fp, size in candidates:
+                if _stop_requested():
+                    break
+                try:
+                    os.remove(fp)
+                except OSError as error:
+                    print(f"  Не удалось удалить старое видео {fp}: {error}", flush=True)
+                    continue
+                removed += 1
+                freed += size
+                # Считаем и по размеру удалённого: btrfs и снимки показывают
+                # освобождённое место с задержкой, и цикл стёр бы весь архив.
+                if free + freed >= target or shutil.disk_usage(archive_root).free >= target:
+                    break
+            if removed:
+                print(f"Циклическая запись: удалено старых видео {removed}, "
+                      f"освобождено {_format_size(freed)}", flush=True)
+            return shutil.disk_usage(archive_root).free >= need
+    except OSError as error:
+        print(f"  Циклическая запись: не удалось освободить место: {error}", flush=True)
+        return False
+
+
+def _ensure_room(archive_root, size):
+    """Освободить место под ``size`` байт с запасом или бросить ENOSPC.
+
+    Запас нужен соседним гнёздам; если вытеснять нечего, хватит и самого файла.
+    """
+    if (not reclaim_space(archive_root, size + CYCLIC_RESERVE_BYTES)
+            and shutil.disk_usage(archive_root).free < size):
+        raise OSError(errno.ENOSPC, "На диске архива нет места, а старых видео для удаления не осталось")
+
+
 def _same_timestamped_copy(dest_dir, file_name, src_stat):
-    """Есть ли уже копия «имя_ГГГГММДД_ЧЧММСС.расш», совпадающая с файлом на карте.
+    """Имя копии «имя_ГГГГММДД_ЧЧММСС.расш», совпадающей с файлом на карте, или None.
 
     Без этой проверки файл, однажды изменившийся на карте, сравнивался только со
     старой версией без метки и при каждом подключении ложился в архив заново.
@@ -1907,18 +2014,26 @@ def _same_timestamped_copy(dest_dir, file_name, src_stat):
         st = os.stat(os.path.join(dest_dir, name), follow_symlinks=False)
         if (stat.S_ISREG(st.st_mode) and st.st_size == src_stat.st_size
                 and abs(st.st_mtime - src_stat.st_mtime) < 1):
-            return True
-    return False
+            return name
+    return None
 
 
-def _copy_files(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None):
+def _copy_files(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None, protected=None):
+    """``protected`` — множество путей сеанса для циклической записи; None — она выключена."""
+    # Корень архива берём до открытия: на Linux _archive_directory отдаёт
+    # /proc/self/fd/N, и его родитель — уже procfs, а не диск архива.
+    archive_root, device_dir = os.path.split(os.path.abspath(dest_root))
+    if protected is not None:
+        # Место под новые папки: mkdir на заполненном диске падает раньше файлов.
+        reclaim_space(archive_root, CYCLIC_RESERVE_BYTES)
     with _archive_directory(dest_root, create=True) as directory:
         return _copy_files_open(src_root, directory, timestamp, progress_label,
                                 total_files, total_bytes, progress_obj, task_id,
-                                start_time, emit_fn)
+                                start_time, emit_fn,
+                                cyclic=None if protected is None else (archive_root, device_dir, protected))
 
 
-def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None):
+def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None, cyclic=None):
     copied_files = 0
     copied_bytes = 0
     # Обработано: скопировано плюс уже лежало в архиве. По ним идёт прогресс,
@@ -1932,6 +2047,8 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
     # Отказов чтения подряд: сброшенный шиной носитель валит их пачкой.
     lost_in_row = 0
     last_emit_t = 0.0
+    if cyclic:
+        archive_root, device_dir, protected = cyclic
 
     def report(file_name, size, copied=True):
         nonlocal last_emit_t
@@ -1952,6 +2069,8 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
         if rel_path == ".":
             rel_path = ""
         dest_dir = os.path.join(dest_root, rel_path) if rel_path else dest_root
+        if cyclic and not os.path.isdir(dest_dir):
+            reclaim_space(archive_root, CYCLIC_RESERVE_BYTES)
         try:
             with _archive_directory(dest_dir, create=True) as dest_dir:
                 for file_name in files:
@@ -1962,14 +2081,22 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                     src_file = os.path.join(root, file_name)
                     dst_file = os.path.join(dest_dir, file_name)
                     try:
+                        if cyclic:
+                            # Защита до проверки: иначе соседнее гнездо успеет
+                            # вытеснить файл, который мы засчитаем сохранённым.
+                            _protect(protected, os.path.join(device_dir, rel_path, file_name))
                         if os.path.lexists(dst_file):
                             src_stat = os.stat(src_file)
                             dst_stat = os.stat(dst_file, follow_symlinks=False)
                             if not stat.S_ISREG(dst_stat.st_mode):
                                 raise OSError("Архивный файл не должен быть ссылкой")
                             _require_archive_device(dst_stat.st_dev)
-                            if ((src_stat.st_size == dst_stat.st_size and abs(src_stat.st_mtime - dst_stat.st_mtime) < 1)
-                                    or _same_timestamped_copy(dest_dir, file_name, src_stat)):
+                            same = (file_name if src_stat.st_size == dst_stat.st_size
+                                    and abs(src_stat.st_mtime - dst_stat.st_mtime) < 1
+                                    else _same_timestamped_copy(dest_dir, file_name, src_stat))
+                            if same:
+                                if cyclic:
+                                    _protect(protected, os.path.join(device_dir, rel_path, same))
                                 backed_up.add(src_file)  # identical copy already exists
                                 done_files += 1
                                 done_bytes += src_stat.st_size
@@ -1978,7 +2105,17 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                             base, ext = os.path.splitext(file_name)
                             dst_file = os.path.join(dest_dir, f"{base}_{timestamp}{ext}")
                         file_size = os.path.getsize(src_file)
-                        _copy_archive_file(src_file, dst_file)
+                        if cyclic:
+                            _protect(protected, os.path.join(device_dir, rel_path, os.path.basename(dst_file)))
+                            _ensure_room(archive_root, file_size)
+                        try:
+                            _copy_archive_file(src_file, dst_file)
+                        except OSError as error:
+                            # Соседние гнёзда могли занять место между проверкой и записью.
+                            if not (cyclic and error.errno == errno.ENOSPC):
+                                raise
+                            _ensure_room(archive_root, file_size)
+                            _copy_archive_file(src_file, dst_file)
                         copied_files += 1
                         copied_bytes += file_size
                         done_files += 1
@@ -2038,6 +2175,9 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
     # отметка «ждём возврата»: к концу работы имя устройства могло уже
     # исчезнуть или смениться, и спрашивать метку по имени поздно.
     fs_uuid = None
+    # Пути архива этого сеанса, закрытые от циклической записи до конца
+    # удаления исходников; None — режим выключен.
+    protected = set() if _cyclic_enabled() else None
     try:
         if progress_queue is not None:
             progress_queue.put_nowait((f"identity:{devname}", "", "identifying", 0, 0,
@@ -2176,7 +2316,8 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
                             raise OSError("Подключён другой диск архива")
                         copied_files, copied_bytes, backed_up, failed = _copy_files(
                             mountpoint, os.path.join(directory, display_id), ts, friendly,
-                            total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=_emit)
+                            total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=_emit,
+                            protected=protected)
                     break
                 except DeviceLost as lost:
                     attempt += 1
@@ -2276,6 +2417,8 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
 
         return device_id, copied_files, copied_bytes
     finally:
+        if protected:
+            release_protected(protected)
         if friendly is not None:
             _log_progress_cache.pop(friendly, None)
         if is_linux:

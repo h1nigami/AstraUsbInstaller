@@ -799,6 +799,20 @@ class App:
         ttk.Label(cleanup_frame, textvariable=self._cleanup_status_var,
                   foreground=self.C["fg_muted"], style="Panel.TLabel").pack(anchor="w", pady=(6, 0))
 
+        cyc_cfg = _load_config()
+        cyclic_frame = ttk.LabelFrame(right, text="Циклическая запись", padding=10)
+        cyclic_frame.pack(fill="x", padx=10, pady=5)
+        self._cyclic_var = tk.BooleanVar(value=bool(cyc_cfg.get("cyclic_enabled", False)))
+        ttk.Checkbutton(cyclic_frame, text="Удалять старые при нехватке места",
+                        variable=self._cyclic_var).pack(anchor="w")
+        ttk.Label(cyclic_frame, text="Если на диске архива кончается место, удаляются самые старые видео.",
+                  wraplength=320, justify="left", foreground=self.C["fg_muted"],
+                  style="Panel.TLabel").pack(anchor="w", pady=(4, 0))
+        ttk.Button(cyclic_frame, text="Сохранить", command=self._save_cyclic_settings).pack(anchor="w", pady=(6, 0))
+        self._cyclic_status_var = tk.StringVar(value="")
+        ttk.Label(cyclic_frame, textvariable=self._cyclic_status_var,
+                  foreground=self.C["fg_muted"], style="Panel.TLabel").pack(anchor="w", pady=(6, 0))
+
         logs_frame = ttk.LabelFrame(right, text="Диагностика", padding=10)
         logs_frame.pack(fill="x", padx=10, pady=5)
 
@@ -1073,6 +1087,12 @@ class App:
         self._bay_count = count
         self._bay_count_var.set(str(count))
         self._build_ports()
+
+    def _save_cyclic_settings(self):
+        if not _update_config({"cyclic_enabled": self._cyclic_var.get()}):
+            messagebox.showerror("Ошибка", CONFIG_ERROR, parent=self.root)
+            return
+        self._cyclic_status_var.set("Настройки сохранены")
 
     def _save_cleanup_settings(self):
         try:
