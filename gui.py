@@ -799,6 +799,26 @@ class App:
         ttk.Label(cleanup_frame, textvariable=self._cleanup_status_var,
                   foreground=self.C["fg_muted"], style="Panel.TLabel").pack(anchor="w", pady=(6, 0))
 
+        cyc_cfg = _load_config()
+        cyclic_frame = ttk.LabelFrame(right, text="Циклическая запись", padding=10)
+        cyclic_frame.pack(fill="x", padx=10, pady=5)
+        self._cyclic_var = tk.BooleanVar(value=bool(cyc_cfg.get("cyclic_enabled", False)))
+        ttk.Checkbutton(cyclic_frame, text="При нехватке места удалять самые старые видео архива",
+                        variable=self._cyclic_var).pack(anchor="w")
+        self._segment_var = tk.BooleanVar(value=bool(cyc_cfg.get("segment_enabled", False)))
+        ttk.Checkbutton(cyclic_frame, text="Резать видео на сегменты при копировании (нужен ffmpeg)",
+                        variable=self._segment_var).pack(anchor="w", pady=(4, 0))
+        seg_row = ttk.Frame(cyclic_frame, style="Panel.TFrame")
+        seg_row.pack(anchor="w", pady=(6, 0))
+        ttk.Label(seg_row, text="Длина сегмента (минут):", style="Panel.TLabel").pack(side="left")
+        self._segment_minutes_var = tk.StringVar(value=str(cyc_cfg.get("segment_minutes", 5)))
+        ttk.Entry(seg_row, textvariable=self._segment_minutes_var, width=6).pack(side="left", padx=6)
+        ttk.Button(seg_row, text="Сохранить", command=self._save_cyclic_settings).pack(side="left")
+        self._cyclic_status_var = tk.StringVar(value="" if shutil.which("ffmpeg")
+                                               else "ffmpeg не найден: нарезка не работает, обновите станцию")
+        ttk.Label(cyclic_frame, textvariable=self._cyclic_status_var,
+                  foreground=self.C["fg_muted"], style="Panel.TLabel").pack(anchor="w", pady=(6, 0))
+
         logs_frame = ttk.LabelFrame(right, text="Диагностика", padding=10)
         logs_frame.pack(fill="x", padx=10, pady=5)
 
@@ -1073,6 +1093,21 @@ class App:
         self._bay_count = count
         self._bay_count_var.set(str(count))
         self._build_ports()
+
+    def _save_cyclic_settings(self):
+        try:
+            minutes = int(self._segment_minutes_var.get().strip())
+            if minutes < 1:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Ошибка", "Введите целое число минут (не менее 1)")
+            return
+        if not _update_config({"cyclic_enabled": self._cyclic_var.get(),
+                               "segment_enabled": self._segment_var.get(),
+                               "segment_minutes": minutes}):
+            messagebox.showerror("Ошибка", CONFIG_ERROR, parent=self.root)
+            return
+        self._cyclic_status_var.set("Настройки сохранены")
 
     def _save_cleanup_settings(self):
         try:

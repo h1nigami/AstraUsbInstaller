@@ -679,8 +679,12 @@ def _load_config(path=None):
         for key in ("lock_timeout_minutes", "auto_cleanup_days"):
             if key in data and (type(data[key]) is not int or data[key] < 0):
                 raise ValueError(f"неверный {key}")
-        if "auto_cleanup_enabled" in data and type(data["auto_cleanup_enabled"]) is not bool:
-            raise ValueError("неверный auto_cleanup_enabled")
+        for key in ("auto_cleanup_enabled", "cyclic_enabled", "segment_enabled"):
+            if key in data and type(data[key]) is not bool:
+                raise ValueError(f"неверный {key}")
+        if "segment_minutes" in data and (type(data["segment_minutes"]) is not int
+                                          or data["segment_minutes"] < 1):
+            raise ValueError("неверный segment_minutes")
         for key in ("backup_dest", *_DEST_CFG_KEYS):
             if key in data and not isinstance(data[key], str):
                 raise ValueError(f"неверный {key}")
@@ -1892,6 +1896,129 @@ def _cleanup_dead_mounts():
             _unmount(target)
 
 
+# --- Циклическая запись: нарезка видео на сегменты и вытеснение старых ---------
+
+SEGMENT_INDEX_FILE = ".segments.json"
+DEFAULT_SEGMENT_MINUTES = 5
+# Свободное место, которое цикличная запись оставляет на диске архива сверх
+# размера копируемого файла.
+CYCLIC_RESERVE_BYTES = int(os.environ.get("USB_CYCLIC_RESERVE_MB", "200")) * 1024 * 1024
+_reclaim_lock = threading.Lock()
+
+
+def _recycle_settings():
+    """(вытеснять старые, длина сегмента в секундах или 0) из config.json."""
+    cfg = _load_config()
+    if cfg.get("_config_unreadable"):
+        return False, 0
+    seconds = 0
+    if cfg.get("segment_enabled") and shutil.which("ffmpeg"):
+        seconds = int(cfg.get("segment_minutes", DEFAULT_SEGMENT_MINUTES)) * 60
+    return bool(cfg.get("cyclic_enabled")), seconds
+
+
+def reclaim_space(archive_root, need, protect_before):
+    """Удалить самые старые видео всего архива, пока не освободится ``need`` байт.
+
+    Не трогает файлы, созданные не раньше ``protect_before`` (ctime): то, что
+    записывает текущий сеанс, вытеснять нельзя. Возвращает True, если места хватает.
+    """
+    with _reclaim_lock:
+        try:
+            if shutil.disk_usage(archive_root).free >= need:
+                return True
+            archive_device = os.stat(archive_root).st_dev
+            candidates = []
+            for path in _device_archive_paths(archive_root):
+                for root, _dirs, files in os.walk(path):
+                    for name in files:
+                        if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+                            continue
+                        fp = os.path.join(root, name)
+                        info = os.stat(fp, follow_symlinks=False)
+                        if (stat.S_ISREG(info.st_mode) and info.st_dev == archive_device
+                                and info.st_ctime < protect_before):
+                            candidates.append((info.st_mtime, fp, info.st_size))
+            candidates.sort()
+            freed = removed = 0
+            for _mtime, fp, size in candidates:
+                try:
+                    os.remove(fp)
+                except OSError as error:
+                    print(f"  Не удалось удалить старый сегмент {fp}: {error}", flush=True)
+                    continue
+                removed += 1
+                freed += size
+                if shutil.disk_usage(archive_root).free >= need:
+                    break
+            if removed:
+                print(f"Циклическая запись: удалено старых видео {removed}, "
+                      f"освобождено {_format_size(freed)}", flush=True)
+            return shutil.disk_usage(archive_root).free >= need
+        except OSError as error:
+            print(f"  Циклическая запись: не удалось освободить место: {error}", flush=True)
+            return False
+
+
+def _ensure_room(archive_root, size, protect_before):
+    """Освободить место под ``size`` байт или бросить ENOSPC."""
+    if not reclaim_space(archive_root, size + CYCLIC_RESERVE_BYTES, protect_before):
+        raise OSError(errno.ENOSPC, "На диске архива нет места, а старых видео для удаления не осталось")
+
+
+def _load_segment_index(dest_dir):
+    try:
+        with open(os.path.join(dest_dir, SEGMENT_INDEX_FILE), encoding="utf-8") as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_segment_index(dest_dir, index):
+    path = os.path.join(dest_dir, SEGMENT_INDEX_FILE)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as stream:
+        json.dump(index, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _segment_video(src_file, dest_dir, base, ext, seconds, src_stat):
+    """Нарезать видео на куски по ``seconds`` секунд без перекодирования.
+
+    Куски собираются во временной папке и переносятся в архив после успеха, так
+    что оборванная нарезка не оставляет в архиве половину файла. Возвращает число
+    кусков. Бросает OSError, если ffmpeg не справился: вызывающий копирует файл целиком.
+    """
+    tmp = tempfile.mkdtemp(prefix=".seg_", dir=dest_dir)
+    try:
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", src_file, "-map", "0",
+               "-c", "copy", "-f", "segment", "-segment_time", str(seconds),
+               "-reset_timestamps", "1", os.path.join(tmp, f"part_%04d{ext}")]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=max(600, int(src_stat.st_size / 1_000_000)))
+        except (OSError, subprocess.SubprocessError) as error:
+            raise OSError(f"ffmpeg не запустился: {error}") from error
+        parts = sorted(n for n in os.listdir(tmp) if n.startswith("part_"))
+        if result.returncode != 0 or not parts:
+            raise OSError(f"ffmpeg не смог нарезать {src_file}: {(result.stderr or '').strip()[-200:]}")
+        total = len(parts)
+        for i, name in enumerate(parts):
+            part = os.path.join(tmp, name)
+            # Время куска — момент его конца в исходной записи: по нему
+            # вытесняются самые старые, внутри одного файла порядок сохраняется.
+            mtime = src_stat.st_mtime - (total - 1 - i) * seconds
+            os.utime(part, (mtime, mtime))
+        for i, name in enumerate(parts):
+            os.replace(os.path.join(tmp, name), os.path.join(dest_dir, f"{base}_s{i:03d}{ext}"))
+        return total
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
 def _same_timestamped_copy(dest_dir, file_name, src_stat):
     """Есть ли уже копия «имя_ГГГГММДД_ЧЧММСС.расш», совпадающая с файлом на карте.
 
@@ -1932,6 +2059,9 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
     # Отказов чтения подряд: сброшенный шиной носитель валит их пачкой.
     lost_in_row = 0
     last_emit_t = 0.0
+    cyclic, segment_seconds = _recycle_settings()
+    protect_before = start_time
+    archive_root = os.path.dirname(os.path.abspath(dest_root))
 
     def report(file_name, size, copied=True):
         nonlocal last_emit_t
@@ -1962,6 +2092,40 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                     src_file = os.path.join(root, file_name)
                     dst_file = os.path.join(dest_dir, file_name)
                     try:
+                        if segment_seconds and os.path.splitext(file_name)[1].lower() in VIDEO_EXTS:
+                            src_stat = os.stat(src_file)
+                            index = _load_segment_index(dest_dir)
+                            entry = index.get(file_name)
+                            if (isinstance(entry, dict) and entry.get("size") == src_stat.st_size
+                                    and abs(entry.get("mtime", 0) - src_stat.st_mtime) < 1):
+                                backed_up.add(src_file)
+                                done_files += 1
+                                done_bytes += src_stat.st_size
+                                report(file_name, src_stat.st_size, copied=False)
+                                continue
+                            base, ext = os.path.splitext(file_name)
+                            seg_base = f"{base}_{timestamp}" if entry else base
+                            if cyclic:
+                                _ensure_room(archive_root, src_stat.st_size, protect_before)
+                            try:
+                                parts = _segment_video(src_file, dest_dir, seg_base, ext,
+                                                       segment_seconds, src_stat)
+                            except OSError as seg_error:
+                                if getattr(seg_error, "errno", None) == errno.ENOSPC:
+                                    raise
+                                print(f"  Нарезка не удалась, копируем целиком: {seg_error}", flush=True)
+                            else:
+                                index[file_name] = {"size": src_stat.st_size,
+                                                    "mtime": src_stat.st_mtime, "parts": parts}
+                                _save_segment_index(dest_dir, index)
+                                copied_files += 1
+                                copied_bytes += src_stat.st_size
+                                done_files += 1
+                                done_bytes += src_stat.st_size
+                                backed_up.add(src_file)
+                                lost_in_row = 0
+                                report(file_name, src_stat.st_size)
+                                continue
                         if os.path.lexists(dst_file):
                             src_stat = os.stat(src_file)
                             dst_stat = os.stat(dst_file, follow_symlinks=False)
@@ -1978,6 +2142,8 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                             base, ext = os.path.splitext(file_name)
                             dst_file = os.path.join(dest_dir, f"{base}_{timestamp}{ext}")
                         file_size = os.path.getsize(src_file)
+                        if cyclic:
+                            _ensure_room(archive_root, file_size, protect_before)
                         _copy_archive_file(src_file, dst_file)
                         copied_files += 1
                         copied_bytes += file_size
