@@ -1,4 +1,4 @@
-"""Циклическая запись: вытеснение старых видео и нарезка на сегменты."""
+"""Циклическая запись: вытеснение самых старых видео при нехватке места."""
 
 import contextlib
 import io
@@ -67,7 +67,7 @@ class CopyFilesCyclicTest(unittest.TestCase):
     def _copy(self, src, dst, cfg_settings, start=None):
         with mock.patch.object(um, "USE_RICH", False), mock.patch.object(um, "IS_TTY", False), \
              mock.patch.object(um, "_require_archive_device"), \
-             mock.patch.object(um, "_recycle_settings", return_value=cfg_settings), \
+             mock.patch.object(um, "_cyclic_enabled", return_value=cfg_settings), \
              contextlib.redirect_stdout(io.StringIO()):
             return um._copy_files_open(src, dst, "20261210_100000", "ID 1", 1, 100, None, 0,
                                        start or time.time(), None)
@@ -79,7 +79,7 @@ class CopyFilesCyclicTest(unittest.TestCase):
         _video(os.path.join(src, "a.mp4"), 100, 1000)
         os.makedirs(dst)
         with mock.patch.object(um, "reclaim_space", return_value=False):
-            _n, _b, backed_up, failed = self._copy(src, dst, (True, 0))
+            _n, _b, backed_up, failed = self._copy(src, dst, True)
         self.assertEqual(failed, 1)
         self.assertEqual(backed_up, set())
         self.assertFalse(os.path.exists(os.path.join(dst, "a.mp4")))
@@ -91,59 +91,11 @@ class CopyFilesCyclicTest(unittest.TestCase):
         _video(os.path.join(src, "a.mp4"), 100, 1000)
         os.makedirs(dst)
         with mock.patch.object(um, "reclaim_space", return_value=True) as reclaim:
-            _n, _b, backed_up, failed = self._copy(src, dst, (True, 0))
+            _n, _b, backed_up, failed = self._copy(src, dst, True)
         self.assertEqual(failed, 0)
         reclaim.assert_called_once()
         self.assertEqual(reclaim.call_args[0][0], os.path.dirname(dst))
         self.assertTrue(os.path.exists(os.path.join(dst, "a.mp4")))
-
-    def test_failed_segmenting_falls_back_to_whole_copy(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        src, dst = os.path.join(tmp.name, "card"), os.path.join(tmp.name, "arch", "Device1")
-        _video(os.path.join(src, "a.mp4"), 100, 1000)
-        os.makedirs(dst)
-        with mock.patch.object(um, "_segment_video", side_effect=OSError("ffmpeg")):
-            _n, _b, backed_up, failed = self._copy(src, dst, (False, 300))
-        self.assertEqual(failed, 0)
-        self.assertTrue(os.path.exists(os.path.join(dst, "a.mp4")))
-
-    def test_segmented_copy_is_indexed_and_not_repeated(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        src, dst = os.path.join(tmp.name, "card"), os.path.join(tmp.name, "arch", "Device1")
-        _video(os.path.join(src, "a.mp4"), 100, 1000)
-        os.makedirs(dst)
-
-        def fake(src_file, dest_dir, base, ext, seconds, st):
-            for i in range(2):
-                _video(os.path.join(dest_dir, f"{base}_s{i:03d}{ext}"), 50, 1000 + i)
-            return 2
-        with mock.patch.object(um, "_segment_video", side_effect=fake) as seg:
-            self._copy(src, dst, (False, 300))
-            _n, _b, backed_up, failed = self._copy(src, dst, (False, 300))
-        self.assertEqual(seg.call_count, 1)
-        self.assertEqual(failed, 0)
-        self.assertEqual(backed_up, {os.path.join(src, "a.mp4")})
-        self.assertTrue(os.path.exists(os.path.join(dst, "a_s001.mp4")))
-
-
-@unittest.skipUnless(um.shutil.which("ffmpeg"), "нужен ffmpeg")
-class RealFfmpegTest(unittest.TestCase):
-    def test_segments_a_real_video(self):
-        import subprocess
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        src = os.path.join(tmp.name, "a.mp4")
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=d=6:s=64x64:r=10",
-                        "-g", "10", "-pix_fmt", "yuv420p", src], check=True)
-        dest = os.path.join(tmp.name, "out")
-        os.makedirs(dest)
-        n = um._segment_video(src, dest, "a", ".mp4", 2, os.stat(src))
-        names = sorted(os.listdir(dest))
-        self.assertEqual(len(names), n)
-        self.assertGreaterEqual(n, 2)
-        self.assertEqual(names[0], "a_s000.mp4")
 
 
 if __name__ == "__main__":

@@ -81,19 +81,13 @@ $SUDO apt-get install -y python3 python3-tk util-linux mount udev \
 # различаются между версиями Astra, поэтому ставим по одному и не падаем,
 # если пакета нет.
 for pkg in x11-utils ntfs-3g exfat-fuse exfatprogs exfat-utils python3-pip \
-           python3-rich python3-pil python3-pil.imagetk mpv vlc eog ffmpeg; do
+           python3-rich python3-pil python3-pil.imagetk mpv vlc eog; do
     if $SUDO apt-get install -y "$pkg" 2>/dev/null; then
         echo "  установлен: $pkg"
     else
         echo "  пропущен (нет в репозитории): $pkg"
     fi
 done
-
-# ffmpeg нужен для нарезки видео на сегменты (циклическая запись). Без него
-# станция копирует файлы целиком, а при нехватке места старые файлы удаляются.
-if ! command -v ffmpeg >/dev/null 2>&1; then
-    echo "ВНИМАНИЕ: ffmpeg не установлен — нарезка на сегменты работать не будет."
-fi
 
 # rich — только красивый прогресс в консоли, GUI без него работает.
 if ! python3 -c "import rich" 2>/dev/null; then
