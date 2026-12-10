@@ -803,8 +803,11 @@ class App:
         cyclic_frame = ttk.LabelFrame(right, text="Циклическая запись", padding=10)
         cyclic_frame.pack(fill="x", padx=10, pady=5)
         self._cyclic_var = tk.BooleanVar(value=bool(cyc_cfg.get("cyclic_enabled", False)))
-        ttk.Checkbutton(cyclic_frame, text="При нехватке места удалять самые старые видео архива",
+        ttk.Checkbutton(cyclic_frame, text="Удалять старые при нехватке места",
                         variable=self._cyclic_var).pack(anchor="w")
+        ttk.Label(cyclic_frame, text="Если на диске архива кончается место, удаляются самые старые видео.",
+                  wraplength=320, justify="left", foreground=self.C["fg_muted"],
+                  style="Panel.TLabel").pack(anchor="w", pady=(4, 0))
         ttk.Button(cyclic_frame, text="Сохранить", command=self._save_cyclic_settings).pack(anchor="w", pady=(6, 0))
         self._cyclic_status_var = tk.StringVar(value="")
         ttk.Label(cyclic_frame, textvariable=self._cyclic_status_var,
