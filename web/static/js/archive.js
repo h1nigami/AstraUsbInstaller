@@ -1,5 +1,6 @@
 // Архив: поиск, просмотр, выделение, комментарии, «не стирать», zip и стирание.
 import * as api from "./api.js";
+import { datePicker } from "./calendar.js";
 import { el, fmtSize, fmtDate, field, page, modal, confirmDialog, toast, guard } from "./ui.js";
 
 const isoDay = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
@@ -10,8 +11,8 @@ export function mount(view, ctx) {
     text: el("input", { type: "search", placeholder: "Имя файла, сотрудник или номер" }),
     device: el("select", {}, el("option", { value: "" }, "Все регистраторы")),
     department: el("select", {}, el("option", { value: "" }, "Все подразделения")),
-    from: el("input", { type: "date", value: isoDay(new Date(today.getTime() - 6 * 86400000)) }),
-    to: el("input", { type: "date", value: isoDay(today) }),
+    from: datePicker(isoDay(new Date(today.getTime() - 6 * 86400000)), days),
+    to: datePicker(isoDay(today), days),
     kind: el("select", {}, ["", "Видео", "Фото", "Документы"].map((k) => el("option", { value: k }, k || "Любой тип"))),
     kept: el("input", { type: "checkbox" }),
   };
@@ -24,7 +25,7 @@ export function mount(view, ctx) {
   const form = el("form", { class: "card filters", onsubmit: (e) => { e.preventDefault(); search(); } },
     el("label", { class: "grow" }, "Поиск", f.text),
     field("Регистратор", f.device), field("Подразделение", f.department),
-    field("С", f.from), field("По", f.to), field("Тип", f.kind),
+    field("С", f.from.input), field("По", f.to.input), field("Тип", f.kind),
     el("label", { class: "check" }, f.kept, "Только «не стирать»"),
     el("button", { class: "btn", type: "submit" }, "Найти"));
   view.append(page(form, list), selbar);
@@ -47,12 +48,19 @@ export function mount(view, ctx) {
     for (const dep of data.departments) f.department.append(el("option", { value: dep }, dep));
   });
 
+  // Остальные фильтры те же, что у поиска: в календаре видно, сколько найдётся за день.
+  function filters() {
+    return { text: f.text.value.trim(), device_id: f.device.value, department: f.department.value,
+      kind: f.kind.value, only_kept: f.kept.checked ? "1" : "" };
+  }
+
+  async function days(from, to) {
+    return (await api.get("/api/days", { ...filters(), date_from: from, date_to: to })).days;
+  }
+
   async function search() {
     list.replaceChildren(el("div", { class: "empty" }, "Ищем…"));
-    const data = await guard(api.get("/api/search", {
-      text: f.text.value.trim(), device_id: f.device.value, department: f.department.value,
-      date_from: f.from.value, date_to: f.to.value, kind: f.kind.value, only_kept: f.kept.checked ? "1" : "",
-    }));
+    const data = await guard(api.get("/api/search", { ...filters(), date_from: f.from.value, date_to: f.to.value }));
     if (!data) { list.replaceChildren(el("div", { class: "empty" }, "Поиск не удался")); return; }
     rows = data.files;
     selected.clear();

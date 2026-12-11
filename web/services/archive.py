@@ -3,6 +3,7 @@
 import os
 import stat
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -40,15 +41,13 @@ def _devices(conn):
     return {row[0]: row for row in rows}
 
 
-def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
-    """Файлы текущего архива по фильтрам, новые сверху, не больше ``limit``."""
-    auth.require(actor, "view")
+def _matches(conn, root, q, cancelled):
+    """Файлы текущего архива, подходящие под фильтры; обход прерывается по ``cancelled``."""
     exts = KINDS.get(q.kind)
     date_from, date_to = _bound(q.date_from, False), _bound(q.date_to, True)
     text = q.text.strip().lower()
     kept = file_notes.kept_paths(conn) if q.only_kept else None
     devices = _devices(conn)
-    found = []
     # ponytail: полный обход архива на каждый запрос; индекс файлов в БД, если станет медленно.
     for path in usb_monitor._device_archive_paths(root, q.device_id):
         device_id = _positive_id(os.path.basename(path)[6:])
@@ -58,7 +57,7 @@ def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
         label = usb_monitor._short_device_label(device_id, name)
         for current, dirs, files in os.walk(path):
             if cancelled():
-                return []
+                return
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
             for filename in files:
                 ext = os.path.splitext(filename)[1].lower()
@@ -80,9 +79,23 @@ def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
                 iso = datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")
                 if date_from and iso < date_from or date_to and iso > date_to:
                     continue
-                found.append({"key": key, "path": full, "filename": filename, "ext": ext,
-                              "size": info.st_size, "mtime": iso, "device_id": device_id,
-                              "device": label, "person": person, "playable": ext in PLAYABLE})
+                yield {"key": key, "path": full, "filename": filename, "ext": ext,
+                       "size": info.st_size, "mtime": iso, "device_id": device_id,
+                       "device": label, "person": person, "playable": ext in PLAYABLE}
+
+
+def day_counts(conn, actor, root, q):
+    """Сколько файлов под фильтрами записано в каждый день: {"ГГГГ-ММ-ДД": N}."""
+    auth.require(actor, "view")
+    return dict(Counter(r["mtime"][:10] for r in _matches(conn, root, q, lambda: False)))
+
+
+def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
+    """Файлы текущего архива по фильтрам, новые сверху, не больше ``limit``."""
+    auth.require(actor, "view")
+    found = list(_matches(conn, root, q, cancelled))
+    if cancelled():
+        return []
     found.sort(key=lambda r: r["mtime"], reverse=True)
     found = found[:limit]
     notes = file_notes.get_many(conn, [r["key"] for r in found])

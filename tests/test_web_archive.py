@@ -99,6 +99,12 @@ class ArchiveTest(WebDb):
         self.assertTrue(os.path.exists(os.path.join(self.root, "Device1", "a.mp4")))
         self.assertFalse(os.path.exists(os.path.join(self.root, "Device2", "d.mp4")))
 
+    def test_day_counts_follow_filters(self):
+        q = archive.Query(date_from="2026-12-01", date_to="2026-12-31")
+        self.assertEqual(archive.day_counts(self.conn, ADMIN, self.root, q), {"2026-12-10": 3, "2026-12-12": 1})
+        q = archive.Query(date_from="2026-12-01", date_to="2026-12-31", device_id=2)
+        self.assertEqual(archive.day_counts(self.conn, ADMIN, self.root, q), {"2026-12-10": 1})
+
     def test_delete_failure_keeps_audit(self):
         real_remove = os.remove
 

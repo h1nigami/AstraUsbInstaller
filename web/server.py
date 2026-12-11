@@ -71,16 +71,23 @@ def _bays(p, h, conn, user, q):
     return {"bays": bays, "count": max(count, len(states)), "disk": disk}
 
 
-def _search(p, h, conn, user, q):
+def _query(q):
     device = q.get("device_id", "")
-    query = archive.Query(text=q.get("text", ""), device_id=int(device) if device.isdigit() else None,
+    return archive.Query(text=q.get("text", ""), device_id=int(device) if device.isdigit() else None,
                           person=q.get("person", ""), department=q.get("department", ""),
                           date_from=q.get("date_from", ""), date_to=q.get("date_to", ""),
                           kind=q.get("kind", ""), only_kept=q.get("only_kept") == "1")
-    files = archive.search_files(conn, user, p.get_root(), query)
+
+
+def _search(p, h, conn, user, q):
+    files = archive.search_files(conn, user, p.get_root(), _query(q))
     for f in files:
         del f["path"]
     return {"files": files, "limit": 500}
+
+
+def _days(p, h, conn, user, q):
+    return {"days": archive.day_counts(conn, user, p.get_root(), _query(q))}
 
 
 def _devices(p, h, conn, user, q):
@@ -201,7 +208,7 @@ def _user_reset(p, h, conn, user, b):
     return {}
 
 
-GET = {"/api/me": _me, "/api/bays": _bays, "/api/search": _search, "/api/devices": _devices,
+GET = {"/api/me": _me, "/api/bays": _bays, "/api/search": _search, "/api/days": _days, "/api/devices": _devices,
        "/api/audit": _audit, "/api/settings": _settings, "/api/users": _users}
 POST = {"/api/login": _login, "/api/logout": _logout, "/api/password": _password,
         "/api/notes/comment": _comment, "/api/notes/keep": _keep, "/api/delete": _delete,
