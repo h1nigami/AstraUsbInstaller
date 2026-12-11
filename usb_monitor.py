@@ -1856,7 +1856,7 @@ def _mount_source(mountpoint):
 def _usb_device_dir(block_path):
     """Каталог USB-устройства в /sys над блочным устройством, или None."""
     path = os.path.dirname(block_path)
-    while len(path) > 1 and os.path.basename(path) != "devices":
+    while os.path.dirname(path) != path and os.path.basename(path) != "devices":
         if os.path.isfile(os.path.join(path, "idVendor")):  # у интерфейсов его нет
             return path
         path = os.path.dirname(path)

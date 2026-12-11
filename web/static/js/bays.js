@@ -13,10 +13,9 @@ function makeBay(no) {
     person: el("span", { class: "person" }),
     fill: el("div", { class: "fill" }),
     msg: el("div", { class: "msg" }, "Вставьте регистратор"),
-    dev: el("span", { class: "dev" }),
   };
   refs.root = el("div", { class: "bay idle" },
-    el("div", { class: "no" }, "Гнездо", el("b", {}, String(no)), refs.dev),
+    el("div", { class: "no" }, "Гнездо", el("b", {}, String(no))),
     el("div", { class: "face" }, refs.fill, refs.id, refs.person),
     el("div", { class: "led" }), refs.msg);
   return refs;
@@ -27,7 +26,6 @@ function paint(refs, bay) {
   refs.root.className = `bay ${state}${refs.root.classList.contains("lit") ? " lit" : ""}`;
   refs.id.textContent = bay ? `№ ${bay.label}` : "Свободно";
   refs.person.textContent = bay ? bay.person : "";
-  refs.dev.textContent = bay ? bay.devname : "";
   refs.fill.style.height = state === "copying" ? `${bay.percent}%` : "";
   refs.msg.textContent = !bay ? "Вставьте регистратор"
     : state === "copying" ? `Копирование ${bay.percent}%`

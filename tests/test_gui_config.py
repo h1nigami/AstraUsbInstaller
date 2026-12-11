@@ -248,6 +248,35 @@ class GuiConfigTest(unittest.TestCase):
         self.assertEqual(app.port_assignment[7], bay)
         self.assertEqual(app.workers_data[7]["state"], "Сканирование")
 
+    def test_pick_bay_prefers_bound_bay_and_skips_reserved(self):
+        bound = {"1-8.2.2": 9, "1-8.4.4": 1}
+        self.assertEqual(gui_mod._pick_bay("1-8.2.2", bound, set(), 10), 8)
+        self.assertEqual(gui_mod._pick_bay("1-8.3.1", bound, set(), 10), 1, "гнёзда с портом заняты не им")
+        self.assertEqual(gui_mod._pick_bay("1-8.2.2", bound, {8}, 10), 1, "своё гнездо занято: в свободное")
+        self.assertEqual(gui_mod._pick_bay(None, {"a": n for n in range(1, 4)}, {3}, 4), 0,
+                         "все свободные закреплены: всё равно показываем")
+        self.assertIsNone(gui_mod._pick_bay(None, {}, {0, 1}, 2))
+        self.assertEqual(gui_mod._pick_bay("x", {"x": 12}, set(), 10), 0, "номер вне сетки не мешает")
+
+    def test_bind_bay_keeps_one_port_per_bay(self):
+        bound = gui_mod._bind_bay({"1-8.4.4": 9, "1-8.3.1": 2}, "1-8.2.2", 9)
+        self.assertEqual(bound, {"1-8.3.1": 2, "1-8.2.2": 9})
+        self.assertEqual(gui_mod._bind_bay(bound, "1-8.2.2", None), {"1-8.3.1": 2})
+
+    def test_usb_port_of_released_recorder(self):
+        self.assertEqual(gui_mod._usb_port("usb:1-8.2.2"), "1-8.2.2")
+        self.assertIsNone(gui_mod._usb_port(""))
+
+    def test_recorder_from_bound_port_lands_in_its_bay(self):
+        app = self._bay_app(10)
+        app._bay_ports = {"1-8.2.2": 9}
+        app.progress_queue.put((5, "5", "copying", 1, 2, "", "usb:1-8.3.1"))
+        app.progress_queue.put((7, "7", "done", 1, 1, "Готово", "usb:1-8.2.2"))
+        app._poll_queue()
+        self.assertEqual(app.port_assignment[7], 8)
+        self.assertEqual(app.port_assignment[5], 0)
+        self.assertEqual(app.workers_data[7]["port"], "1-8.2.2")
+
     def test_late_worker_error_lands_on_existing_tile(self):
         # Сбой после определения номера приходит без номера, только с именем
         # устройства. Вторая плитка не нужна: краснеть должна та, что зависла.

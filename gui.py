@@ -139,6 +139,42 @@ def _tile_rows(workers_data):
     return workers_data
 
 
+def _usb_port(devname):
+    """Порт USB регистратора (например, 1-8.2.2) по имени устройства, или None."""
+    if not devname:
+        return None
+    if devname.startswith("usb:"):  # регистратор уже отпущен с шины
+        return devname[4:]
+    usb = usb_monitor._usb_device_dir(os.path.realpath(f"/sys/class/block/{devname}"))
+    return os.path.basename(usb) if usb else None
+
+
+def _pick_bay(port, bay_ports, used, count):
+    """Индекс гнезда для новой плитки: своё по привязке порта, иначе первое свободное
+    из незакреплённых, иначе любое свободное. None, если свободных нет."""
+    bay = bay_ports.get(port) if port else None
+    if bay and 1 <= bay <= count and bay - 1 not in used:
+        return bay - 1
+    reserved = {n - 1 for n in bay_ports.values()}
+    free = [i for i in range(count) if i not in used]
+    return next((i for i in free if i not in reserved), free[0] if free else None)
+
+
+def _bind_bay(bay_ports, port, bay):
+    """Закрепить порт за гнездом (bay=None — отвязать). У гнезда один порт."""
+    bound = {p: n for p, n in bay_ports.items() if p != port and n != bay}
+    if bay:
+        bound[port] = bay
+    return bound
+
+
+def _get_bay_ports(cfg):
+    ports = cfg.get("bay_ports")
+    if not isinstance(ports, dict):
+        return {}
+    return {p: n for p, n in ports.items() if isinstance(p, str) and type(n) is int and n > 0}
+
+
 def _get_bay_count(cfg):
     count = cfg.get("bay_count", 10)
     return count if type(count) is int and 1 <= count <= MAX_BAY_COUNT else 10
@@ -241,6 +277,7 @@ class App:
 
         cfg = _load_config()
         self._bay_count = _get_bay_count(cfg)
+        self._bay_ports = _get_bay_ports(cfg)
         self._lock_timeout = int(cfg.get("lock_timeout_minutes", 10)) * 60
         self._last_activity = time.time()
         self._cleanup_enabled = bool(cfg.get("auto_cleanup_enabled", False))
@@ -774,8 +811,9 @@ class App:
             inner.pack(fill="both", expand=True, padx=1, pady=1)
 
             # Тот же номер гнезда видят пользователи веб-панели.
-            tk.Label(inner, text=f"Гнездо {i + 1}", font=("Segoe UI", 10, "bold"), anchor="w",
-                     fg=self.C["fg_muted"], bg="#162033").pack(fill="x", ipadx=8, ipady=2)
+            title = tk.Label(inner, text=f"Гнездо {i + 1}", font=("Segoe UI", 10, "bold"), anchor="w",
+                             fg=self.C["fg_muted"], bg="#162033")
+            title.pack(fill="x", ipadx=8, ipady=2)
 
             preview = tk.Label(inner, text="Простой", font=("Segoe UI", 18, "bold"),
                                fg="white", bg=self.C["accent"])
@@ -785,9 +823,61 @@ class App:
                               fg=self.C["fg_main"], bg=self.C["bg_panel"])
             status.pack(fill="x", ipady=8)
 
+            # Нажатие на плитку: указать, в каком разъёме корпуса стоит регистратор.
+            for widget in (title, preview, status):
+                widget.bind("<Button-1>", lambda _e, bay=i: self._choose_bay(bay))
             self.ports.append({"frame": cell, "preview": preview, "status": status, "device_id": None})
 
         self._refresh_workers()
+
+    def _choose_bay(self, index):
+        """Спросить, какой это разъём на корпусе, и закрепить за ним порт регистратора."""
+        did = self.ports[index]["device_id"]
+        port = self.workers_data.get(did, {}).get("port") if did is not None else None
+        if not port:
+            return
+        if not self.tabs_unlocked:
+            if not self._prompt_unlock():
+                return
+            self.tabs_unlocked = True
+        self._last_activity = time.time()
+        C = self.C
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Разъём регистратора")
+        dlg.configure(bg=C["bg_panel"])
+        dlg.transient(self.root)
+        dlg.wait_visibility(dlg)
+        dlg.grab_set()
+        tk.Label(dlg, text=f"В каком разъёме на корпусе стоит регистратор {self.workers_data[did]['device']}?",
+                 font=("Segoe UI", 16, "bold"), fg=C["fg_main"], bg=C["bg_panel"],
+                 wraplength=640).pack(padx=24, pady=(20, 6))
+        tk.Label(dlg, text="Станция запомнит разъём, и регистратор из него всегда будет в этом гнезде.",
+                 font=("Segoe UI", 11), fg=C["fg_muted"], bg=C["bg_panel"]).pack(padx=24)
+        grid = tk.Frame(dlg, bg=C["bg_panel"])
+        grid.pack(padx=24, pady=16)
+
+        def bind(bay):
+            ports = _bind_bay(self._bay_ports, port, bay)
+            if not _update_config({"bay_ports": ports}):
+                messagebox.showerror("Ошибка", CONFIG_ERROR, parent=dlg)
+                return
+            self._bay_ports = ports
+            # Плитка переезжает в своё гнездо, а стоявшая там без привязки — в свободное.
+            occupant = next((d for d, i in self.port_assignment.items() if bay and i == bay - 1), None)
+            for moved in {did, occupant} - {None}:
+                self.port_assignment.pop(moved, None)
+            dlg.destroy()
+            self._refresh_workers()
+
+        for n in range(1, len(self.ports) + 1):
+            ttk.Button(grid, text=str(n), width=4, command=lambda n=n: bind(n)).grid(
+                row=(n - 1) // 6, column=(n - 1) % 6, padx=4, pady=4, ipady=8)
+        buttons = tk.Frame(dlg, bg=C["bg_panel"])
+        buttons.pack(pady=(0, 20))
+        if port in self._bay_ports:
+            ttk.Button(buttons, text="Отвязать разъём", command=lambda: bind(None)).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Отмена", command=dlg.destroy).pack(side="left", padx=6)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
     def _build_settings_tab(self, nb):
         tab = ttk.Frame(nb)
@@ -2006,7 +2096,9 @@ class App:
                             self.port_assignment[device_id] = freed
 
                 previous = self.workers_data.get(device_id, {})
+                port = (previous.get("port") if previous.get("devname") == devname else None)                     or _usb_port(devname) or previous.get("port")
                 self.workers_data[device_id] = {
+                    "port": port,
                     "device": display_id,
                     "state": {"identifying": "Определение ID", "scanning": "Сканирование", "copying": "Копирование", "done": "Готово", "error": "Ошибка",
                               "detached": "Переподключение", "stopped": "Остановлено"}.get(state, state),
@@ -2071,8 +2163,8 @@ class App:
             if dev_id in self.port_assignment:
                 pi = self.port_assignment[dev_id]
             else:
-                used = set(self.port_assignment.values())
-                pi = next((i for i in range(len(self.ports)) if i not in used), None)
+                pi = _pick_bay(data.get("port"), getattr(self, "_bay_ports", {}),
+                               set(self.port_assignment.values()), len(self.ports))
                 if pi is None:
                     continue
                 self.port_assignment[dev_id] = pi
