@@ -42,10 +42,22 @@ export function mount(view) {
   const bar = el("div", { class: "bar" }, fill);
   const grid = el("div", { class: "grid" });
   const overflow = el("p", { class: "muted", hidden: true });
-  view.append(page(
+  const wide = page(
     el("div", { class: "disk" }, el("div", {}, el("small", {}, "Диск архива"), free), bar, used),
-    overflow, grid));
+    overflow, grid);
+  wide.classList.add("wide");
+  view.append(wide);
   const cells = [];
+
+  // Ровные ряды, как на станции: 10 гнёзд — два ряда по 5, а не 6 + 4.
+  function layout() {
+    const min = innerWidth <= 720 ? 150 : 220;
+    const fit = Math.max(1, Math.floor((grid.clientWidth + 14) / (min + 14)));
+    const cols = Math.ceil(cells.length / Math.ceil(cells.length / fit)) || 1;
+    grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  }
+  const resize = new ResizeObserver(layout);
+  resize.observe(grid);
   let timer = null;
   let stopped = false;
 
@@ -69,6 +81,7 @@ export function mount(view) {
         grid.append(refs.root);
         setTimeout(() => refs.root.classList.add("lit"), 120 + cells.length * 80);
         cells.push(refs);
+        layout();
       }
       const byNo = new Map(data.bays.map((b) => [b.no, b]));
       cells.forEach((refs, i) => paint(refs, byNo.get(i + 1)));
@@ -79,5 +92,5 @@ export function mount(view) {
     if (!stopped) timer = setTimeout(tick, 1000);
   }
   tick();
-  return () => { stopped = true; clearTimeout(timer); };
+  return () => { stopped = true; clearTimeout(timer); resize.disconnect(); };
 }
