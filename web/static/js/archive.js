@@ -99,7 +99,8 @@ export function mount(view, ctx) {
           el("span", {}, fmtDate(r.mtime)), el("span", {}, fmtSize(r.size)), marks(r, r.fresh), action(r));
           return rec;
         }),
-        rows.length >= (limit || 500) ? el("div", { class: "more" }, `Показаны первые ${rows.length}. Сузьте поиск, чтобы увидеть остальные.`) : null);
+        // replaceChildren, в отличие от el(), пишет null текстом «null».
+        ...(rows.length >= (limit || 500) ? [el("div", { class: "more" }, `Показаны первые ${rows.length}. Сузьте поиск, чтобы увидеть остальные.`)] : []));
       rows.forEach((r) => delete r.fresh);
     }
     const size = rows.filter((r) => selected.has(r.key)).reduce((s, r) => s + r.size, 0);
