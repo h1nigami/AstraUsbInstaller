@@ -17,8 +17,7 @@ from usb_monitor import monitor_usb, set_safe_removal, safe_removal_active, DB_P
 from usb_monitor import _archive_path_allowed, _copy_archive_file, safe_removal_status, _log_once, dest_available
 import updater
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".webp", ".heic", ".raw", ".cr2", ".nef"}
-DOC_EXTS   = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".odt", ".ods"}
+from usb_monitor import IMAGE_EXTS, DOC_EXTS
 
 try:
     from PIL import Image, ImageTk as _ImageTk

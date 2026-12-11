@@ -1,0 +1,180 @@
+"""Архив для панели: поиск, проверка путей из запросов, отметки, стирание, zip."""
+
+import os
+import stat
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime
+
+import usb_monitor
+from usb_monitor import DOC_EXTS, IMAGE_EXTS, VIDEO_EXTS, _archive_key, _positive_id
+from web.repositories import audit, file_notes
+from web.services import Invalid, auth
+
+PLAYABLE = {".mp4", ".webm", ".jpg", ".jpeg", ".png", ".gif", ".webp"}
+KINDS = {"Видео": VIDEO_EXTS, "Фото": IMAGE_EXTS, "Документы": DOC_EXTS}
+MAX_COMMENT = 500
+
+
+@dataclass
+class Query:
+    text: str = ""
+    device_id: int = None
+    person: str = ""
+    department: str = ""
+    date_from: str = ""
+    date_to: str = ""
+    kind: str = ""
+    only_kept: bool = False
+
+
+def _bound(value, end):
+    if not value:
+        return ""
+    return value + ("T23:59:59" if end else "T00:00:00") if len(value) == 10 else value
+
+
+def _devices(conn):
+    rows = conn.execute("""SELECT d.id, d.name, d.person, COALESCE(e.department, '')
+                           FROM devices d LEFT JOIN employees e ON e.id = d.employee_id""")
+    return {row[0]: row for row in rows}
+
+
+def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
+    """Файлы текущего архива по фильтрам, новые сверху, не больше ``limit``."""
+    auth.require(actor, "view")
+    exts = KINDS.get(q.kind)
+    date_from, date_to = _bound(q.date_from, False), _bound(q.date_to, True)
+    text = q.text.strip().lower()
+    kept = file_notes.kept_paths(conn) if q.only_kept else None
+    devices = _devices(conn)
+    found = []
+    # ponytail: полный обход архива на каждый запрос; индекс файлов в БД, если станет медленно.
+    for path in usb_monitor._device_archive_paths(root, q.device_id):
+        device_id = _positive_id(os.path.basename(path)[6:])
+        _id, name, person, department = devices.get(device_id, (device_id, "", "", ""))
+        if q.person and person != q.person or q.department and department != q.department:
+            continue
+        label = usb_monitor._short_device_label(device_id, name)
+        for current, dirs, files in os.walk(path):
+            if cancelled():
+                return []
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
+            for filename in files:
+                ext = os.path.splitext(filename)[1].lower()
+                if exts is not None and ext not in exts:
+                    continue
+                full = os.path.join(current, filename)
+                key = os.path.relpath(full, root).replace(os.sep, "/")
+                if kept is not None and _archive_key(key) not in kept:
+                    continue
+                if text and text not in filename.lower() and text not in person.lower() \
+                        and text not in label.lower():
+                    continue
+                try:
+                    info = os.stat(full, follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                iso = datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")
+                if date_from and iso < date_from or date_to and iso > date_to:
+                    continue
+                found.append({"key": key, "path": full, "filename": filename, "ext": ext,
+                              "size": info.st_size, "mtime": iso, "device_id": device_id,
+                              "device": label, "person": person, "playable": ext in PLAYABLE})
+    found.sort(key=lambda r: r["mtime"], reverse=True)
+    found = found[:limit]
+    notes = file_notes.get_many(conn, [r["key"] for r in found])
+    for r in found:
+        note = notes.get(_archive_key(r["key"]))
+        r["comment"], r["keep"] = (note.comment, note.keep) if note else ("", False)
+    return found
+
+
+def resolve(root, key):
+    """Абсолютный путь файла ``DeviceN/...`` внутри архива или FileNotFoundError."""
+    parts = key.replace("\\", "/").split("/") if isinstance(key, str) else []
+    if (len(parts) < 2 or any(p in ("", ".", "..") for p in parts)
+            or not parts[0].startswith("Device") or _positive_id(parts[0][6:]) is None):
+        raise FileNotFoundError(key)
+    path = root
+    for part in parts:
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            raise FileNotFoundError(key)
+    real = os.path.realpath(path)
+    base = os.path.realpath(os.path.join(root, parts[0]))
+    if not real.startswith(base + os.sep):
+        raise FileNotFoundError(key)
+    try:
+        if not stat.S_ISREG(os.stat(real, follow_symlinks=False).st_mode):
+            raise FileNotFoundError(key)
+    except OSError:
+        raise FileNotFoundError(key) from None
+    return real
+
+
+def _checked(root, keys):
+    if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
+        raise Invalid("Не выбраны файлы")
+    for key in keys:
+        try:
+            resolve(root, key)
+        except FileNotFoundError:
+            raise Invalid(f"Файл не найден: {key}") from None
+    return keys
+
+
+def _summary(keys):
+    return ", ".join(keys[:20]) + (f" и ещё {len(keys) - 20}" if len(keys) > 20 else "")
+
+
+def set_comment(conn, actor, ip, root, keys, text):
+    auth.require(actor, "comment")
+    text = str(text or "").strip()
+    if len(text) > MAX_COMMENT:
+        raise Invalid(f"Комментарий длиннее {MAX_COMMENT} символов")
+    keys = _checked(root, keys)
+    file_notes.set_comment(conn, keys, text, actor.login)
+    audit.add(conn, actor.login, ip, "comment", _summary(keys), text)
+
+
+def set_keep(conn, actor, ip, root, keys, keep):
+    auth.require(actor, "keep")
+    keys = _checked(root, keys)
+    file_notes.set_keep(conn, keys, bool(keep), actor.login)
+    audit.add(conn, actor.login, ip, "keep" if keep else "unkeep", _summary(keys))
+
+
+def delete(conn, actor, ip, root, keys):
+    """Стереть файлы; отмеченные «не стирать» и файлы идущих сеансов пропускаются."""
+    auth.require(actor, "delete")
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        raise Invalid("Не выбраны файлы")
+    result, removed = {"deleted": 0, "kept": 0, "missing": 0}, []
+    # Та же блокировка, что у циклической записи: проверка отметки и удаление — одно целое.
+    with usb_monitor._reclaim_lock:
+        kept = usb_monitor.kept_archive_keys() | set(usb_monitor._cyclic_protected)
+        for key in keys:
+            if _archive_key(key) in kept:
+                result["kept"] += 1
+                continue
+            try:
+                os.remove(resolve(root, key))
+            except FileNotFoundError:
+                result["missing"] += 1
+                continue
+            removed.append(key)
+            result["deleted"] += 1
+    if removed:
+        file_notes.forget(conn, removed)
+    audit.add(conn, actor.login, ip, "delete", _summary(removed),
+              f"удалено {result['deleted']}, пропущено с отметкой {result['kept']}, не найдено {result['missing']}")
+    return result
+
+
+def zip_stream(root, keys, out):
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for key in keys:
+            z.write(resolve(root, key), key.replace("\\", "/"))

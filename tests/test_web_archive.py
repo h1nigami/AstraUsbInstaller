@@ -1,0 +1,125 @@
+"""Архив веб-панели: поиск, проверка путей, стирание с отметками, zip, гнёзда."""
+
+import io
+import os
+import sys
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import usb_monitor as um
+from tests.test_web_repositories import WebDb
+from web.models.bay import BayState
+from web.models.user import PERMISSIONS, User
+from web.repositories import file_notes, staff
+from web.services import Denied, archive, bays
+
+ADMIN = User(1, "admin", "", frozenset(PERMISSIONS), True, False)
+VIEWER = User(2, "ivan", "", frozenset({"view"}), True, False)
+
+
+def _touch(path, when, size=10):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"x" * size)
+    ts = when.timestamp()
+    os.utime(path, (ts, ts))
+
+
+class ArchiveTest(WebDb):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(tmp.name, "arch")
+        self.outside = os.path.join(tmp.name, "secret.txt")
+        with open(self.outside, "w") as f:
+            f.write("секрет")
+        self.add_device(1, "Петров А.С.")
+        self.add_device(2, "Сидорова Е.В.")
+        emp = staff.create(self.conn, "Петров А.С.", "1", "Охрана")
+        self.conn.execute("UPDATE devices SET employee_id = ? WHERE id = 1", (emp,))
+        self.conn.commit()
+        _touch(os.path.join(self.root, "Device1", "a.mp4"), datetime(2026, 12, 10, 8, 15))
+        _touch(os.path.join(self.root, "Device1", "sub", "b.jpg"), datetime(2026, 12, 10, 9, 0))
+        _touch(os.path.join(self.root, "Device1", "c.avi"), datetime(2026, 12, 12, 9, 0))
+        _touch(os.path.join(self.root, "Device2", "d.mp4"), datetime(2026, 12, 10, 10, 0))
+
+    def keys(self, results):
+        return sorted(r["key"] for r in results)
+
+    def test_search_matches_gui_rules(self):
+        q = archive.Query(date_from="2026-12-10", date_to="2026-12-10")
+        self.assertEqual(self.keys(archive.search_files(self.conn, ADMIN, self.root, q)),
+                         ["Device1/a.mp4", "Device1/sub/b.jpg", "Device2/d.mp4"])
+        q = archive.Query(kind="Фото")
+        self.assertEqual(self.keys(archive.search_files(self.conn, ADMIN, self.root, q)), ["Device1/sub/b.jpg"])
+        q = archive.Query(text="петров")
+        self.assertEqual(len(archive.search_files(self.conn, ADMIN, self.root, q)), 3)
+        newest = archive.search_files(self.conn, ADMIN, self.root, archive.Query(), limit=2)
+        self.assertEqual([r["key"] for r in newest], ["Device1/c.avi", "Device2/d.mp4"])
+        first = archive.search_files(self.conn, ADMIN, self.root, archive.Query(text="a.mp4"))[0]
+        self.assertEqual((first["person"], first["playable"], first["keep"]), ("Петров А.С.", True, False))
+
+    def test_search_by_department_and_only_kept(self):
+        q = archive.Query(department="Охрана")
+        self.assertEqual(len(archive.search_files(self.conn, ADMIN, self.root, q)), 3)
+        file_notes.set_keep(self.conn, ["Device2/d.mp4"], True, "admin")
+        file_notes.set_comment(self.conn, ["Device2/d.mp4"], "жалоба", "admin")
+        found = archive.search_files(self.conn, ADMIN, self.root, archive.Query(only_kept=True))
+        self.assertEqual([(r["key"], r["keep"], r["comment"]) for r in found], [("Device2/d.mp4", True, "жалоба")])
+
+    def test_resolve_rejects_escape(self):
+        try:
+            os.symlink(self.outside, os.path.join(self.root, "Device1", "link.mp4"))
+        except OSError:
+            pass  # Windows без прав разработчика
+        bad = ["../secret.txt", "Device1/../../secret.txt", self.outside, "Device0/a.mp4",
+               "Devicex/a.mp4", "Device1", "Device1/nope.mp4", "Device1//a.mp4", ""]
+        if os.path.islink(os.path.join(self.root, "Device1", "link.mp4")):
+            bad.append("Device1/link.mp4")
+        for key in bad:
+            with self.subTest(key=key), self.assertRaises(FileNotFoundError):
+                archive.resolve(self.root, key)
+        self.assertEqual(archive.resolve(self.root, "Device1/sub/b.jpg"),
+                         os.path.realpath(os.path.join(self.root, "Device1", "sub", "b.jpg")))
+
+    def test_delete_skips_kept_and_active_session(self):
+        file_notes.set_keep(self.conn, ["Device1/a.mp4"], True, "admin")
+        session = set()
+        um._protect(session, "Device1/c.avi")
+        self.addCleanup(um.release_protected, session)
+        result = archive.delete(self.conn, ADMIN, "ip", self.root,
+                                ["Device1/a.mp4", "Device1/c.avi", "Device2/d.mp4", "Device2/zzz.mp4"])
+        self.assertEqual(result, {"deleted": 1, "kept": 2, "missing": 1})
+        self.assertTrue(os.path.exists(os.path.join(self.root, "Device1", "a.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Device2", "d.mp4")))
+
+    def test_viewer_cannot_delete_or_mark(self):
+        for call in (lambda: archive.delete(self.conn, VIEWER, "ip", self.root, ["Device2/d.mp4"]),
+                     lambda: archive.set_keep(self.conn, VIEWER, "ip", self.root, ["Device2/d.mp4"], True),
+                     lambda: archive.set_comment(self.conn, VIEWER, "ip", self.root, ["Device2/d.mp4"], "x")):
+            with self.assertRaises(Denied):
+                call()
+
+    def test_zip_contains_selected_files(self):
+        out = io.BytesIO()
+        archive.zip_stream(self.root, ["Device1/a.mp4", "Device1/sub/b.jpg"], out)
+        with zipfile.ZipFile(io.BytesIO(out.getvalue())) as z:
+            self.assertEqual(sorted(z.namelist()), ["Device1/a.mp4", "Device1/sub/b.jpg"])
+
+
+class BaysTest(unittest.TestCase):
+    def test_snapshot_is_a_copy(self):
+        states = [BayState(1, 7, "7", "Петров", "copying", 46, "", "sdb")]
+        bays.publish(states)
+        states.append(None)
+        self.assertEqual(len(bays.snapshot()), 1)
+        self.assertEqual(bays.snapshot()[0].percent, 46)
+
+
+if __name__ == "__main__":
+    unittest.main()
