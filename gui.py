@@ -5,6 +5,7 @@ import platform
 import queue
 import shutil
 import sqlite3
+import ssl
 import subprocess
 import time
 import threading
@@ -18,6 +19,14 @@ from usb_monitor import _archive_path_allowed, _copy_archive_file, safe_removal_
 import updater
 
 from usb_monitor import IMAGE_EXTS, DOC_EXTS
+from web import tls as web_tls
+from web.models.bay import BayState
+from web.models.user import PERMISSIONS, User
+from web.repositories import db as web_db
+from web.server import WebPanel
+from web.services import Denied as WebDenied, Invalid as WebInvalid
+from web.services import audit as web_audit, auth as web_auth, bays as web_bays, settings as web_settings
+from web.services import users as web_users
 
 try:
     from PIL import Image, ImageTk as _ImageTk
@@ -120,6 +129,32 @@ UPDATE_STARTED = "Проверка обновления запущена"
 NO_NETWORK = "Нет подключения к интернету"
 
 
+# Действия со станции пишутся в журнал панели от этого имени.
+STATION_USER = User(0, "станция", "Станция", frozenset(PERMISSIONS), True, False)
+WEB_CERT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "web")
+WEB_KEYS = {"web_enabled", "web_port", "web_cert", "web_key"}
+
+
+def _bay_states(ports, workers_data):
+    """Снимок плиток станции для веб-панели: номер гнезда = номер плитки."""
+    states = []
+    for no, port in enumerate(ports, 1):
+        did = port.get("device_id")
+        data = workers_data.get(did) if did is not None else None
+        if not data:
+            continue
+        states.append(BayState(no, did if isinstance(did, int) else None, str(data.get("device", "")),
+                               "", data.get("state_raw", ""), int(data.get("percent", 0)),
+                               str(data.get("message", "")), str(data.get("devname", ""))))
+    return states
+
+
+def _panel_addresses(ips, port):
+    if not port:
+        return []
+    return [f"https://{ip}{'' if port == 443 else f':{port}'}" for ip in ips]
+
+
 def _start_update_service(runner=subprocess.run, network_check=updater.has_network,
                           require_network=True):
     """Пнуть внешний юнит проверки обновлений (oneshot, вне сервиса GUI).
@@ -195,11 +230,26 @@ class App:
         conn = _init_db()
         conn.close()
 
+        self._web = WebPanel(on_settings_changed=lambda changed: self.root.after(0, self._on_web_settings, changed))
+        self._web_status = tk.StringVar(value="Веб-панель: запуск...")
+        try:
+            conn = web_db.connect()
+            try:
+                web_db.migrate(conn)
+                exit_password = _get_exit_password()
+                if exit_password:
+                    web_auth.ensure_admin(conn, exit_password)
+            finally:
+                conn.close()
+        except sqlite3.Error as error:
+            print(f"Веб-панель: база недоступна: {error}", flush=True)
+
         self._build_ui()
         self.root.bind_all("<Button>", self._touch_activity, add=True)
         self.root.bind_all("<Key>", self._touch_activity, add=True)
         self._poll_queue()
         self._start_monitor()
+        self._start_web()
         self._start_update_status_watch()
         self._check_lock_timeout()
         if self._cleanup_enabled:
@@ -314,6 +364,7 @@ class App:
         self._build_search_tab(self.nb)
         self._build_devices_tab(self.nb)
         self._build_settings_tab(self.nb)
+        self._build_web_tab(self.nb)
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _prompt_unlock(self):
@@ -688,6 +739,10 @@ class App:
 
             inner = tk.Frame(cell, bg=self.C["bg_panel"], bd=0)
             inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+            # Тот же номер гнезда видят пользователи веб-панели.
+            tk.Label(inner, text=f"Гнездо {i + 1}", font=("Segoe UI", 10, "bold"), anchor="w",
+                     fg=self.C["fg_muted"], bg="#162033").pack(fill="x", ipadx=8, ipady=2)
 
             preview = tk.Label(inner, text="Простой", font=("Segoe UI", 18, "bold"),
                                fg="white", bg=self.C["accent"])
@@ -1362,6 +1417,7 @@ class App:
                       f"станция остановлена оператором", flush=True)
                 dlg.destroy()
                 self.stop_event.set()
+                self._web.stop()
                 self.root.destroy()
             else:
                 err_var.set("Неверный пароль")
@@ -1932,6 +1988,7 @@ class App:
                               "detached": "Переподключение", "stopped": "Остановлено"}.get(state, state),
                     "state_raw": state,
                     "progress": f"{pct}% ({self._fmt_size(current)} / {self._fmt_size(total)})" if total else msg,
+                    "percent": pct,
                     "files": str(current) if state == "copying" else "",
                     "size": self._fmt_size(total),
                     "message": msg,
@@ -2031,6 +2088,274 @@ class App:
             f"Подключено {len(tracked)} регистраторов, показано {len(self.ports)}. "
             "Увеличьте количество гнёзд в настройках."
             if len(tracked) > len(self.ports) else "")
+        web_bays.publish(_bay_states(self.ports, self.workers_data))
+
+    # --- Веб-панель ----------------------------------------------------------
+
+    def _start_web(self):
+        """Запустить или перезапустить панель по config.json (в фоне: сертификат создаётся небыстро)."""
+        def run():
+            cfg = web_settings.current()
+            if not cfg["web_enabled"]:
+                self._web.stop()
+                text = "Веб-панель выключена"
+            else:
+                try:
+                    cert, key = ((cfg["web_cert"], cfg["web_key"]) if cfg["web_cert"] or cfg["web_key"]
+                                 else web_tls.ensure_self_signed(WEB_CERT_DIR))
+                    self._web.restart(cfg["web_port"], cert, key, host="")
+                    addresses = _panel_addresses(web_tls.local_ips(), self._web.port)
+                    text = "Веб-панель работает: " + (", ".join(addresses) or f"порт {self._web.port}")
+                except Exception as error:  # noqa: BLE001 — станция работает и без панели
+                    print(f"Веб-панель не запущена: {error}", flush=True)
+                    text = (f"Веб-панель не запущена: {error}"
+                            + (f". Работает прежний порт {self._web.port}" if self._web.port else ""))
+            try:
+                self.root.after(0, self._web_status.set, text)
+            except (tk.TclError, RuntimeError):
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_web_settings(self, changed):
+        """Применить настройки, изменённые из веб-панели, без перезапуска станции."""
+        cfg = _load_config()
+        if "bay_count" in changed:
+            self._bay_count = _get_bay_count(cfg)
+            self._bay_count_var.set(str(self._bay_count))
+            self._build_ports()
+        if "lock_timeout_minutes" in changed:
+            self._lock_timeout = int(cfg.get("lock_timeout_minutes", 10)) * 60
+            self._timeout_var.set(str(int(self._lock_timeout / 60)))
+            self._refresh_timeout_status()
+        if changed & {"auto_cleanup_enabled", "auto_cleanup_days"}:
+            self._cleanup_enabled = bool(cfg.get("auto_cleanup_enabled", False))
+            self._cleanup_days = int(cfg.get("auto_cleanup_days", 30))
+            self._cleanup_enabled_var.set(self._cleanup_enabled)
+            self._cleanup_days_var.set(str(self._cleanup_days))
+        if "cyclic_enabled" in changed:
+            self._cyclic_var.set(bool(cfg.get("cyclic_enabled", False)))
+        if changed & WEB_KEYS:
+            self._load_web_form()
+            self._start_web()
+
+    def _web_call(self, func, *args, ok=None):
+        """Выполнить действие сервиса панели от имени станции и показать результат."""
+        try:
+            conn = web_db.connect()
+            try:
+                result = func(conn, STATION_USER, *args)
+            finally:
+                conn.close()
+        except (WebInvalid, WebDenied) as error:
+            messagebox.showwarning("Веб-панель", str(error))
+            return None
+        except sqlite3.Error as error:
+            messagebox.showerror("Веб-панель", f"База недоступна: {error}")
+            return None
+        if ok:
+            messagebox.showinfo("Веб-панель", ok)
+        return True if result is None else result
+
+    def _build_web_tab(self, nb):
+        C = self.C
+        tab = ttk.Frame(nb)
+        nb.add(tab, text="Веб-панель")
+        top = ttk.LabelFrame(tab, text="Доступ из браузера", padding=10)
+        top.pack(fill="x", padx=10, pady=(8, 4))
+        ttk.Label(top, textvariable=self._web_status, foreground=C["brand"], wraplength=900,
+                  style="Panel.TLabel").pack(anchor="w")
+        row = ttk.Frame(top, style="Panel.TFrame")
+        row.pack(anchor="w", pady=(6, 0))
+        self._web_enabled_var = tk.BooleanVar()
+        ttk.Checkbutton(row, text="Включена", variable=self._web_enabled_var).pack(side="left")
+        ttk.Label(row, text="  Порт:", style="Panel.TLabel").pack(side="left")
+        self._web_port_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self._web_port_var, width=6).pack(side="left", padx=4)
+        ttk.Button(row, text="Применить", command=self._save_web_settings).pack(side="left", padx=4)
+        cert_row = ttk.Frame(top, style="Panel.TFrame")
+        cert_row.pack(anchor="w", pady=(6, 0))
+        self._web_cert_var = tk.StringVar()
+        ttk.Label(cert_row, textvariable=self._web_cert_var, style="Panel.TLabel").pack(side="left")
+        ttk.Button(cert_row, text="Свой сертификат", command=self._choose_web_cert).pack(side="left", padx=6)
+        ttk.Button(cert_row, text="Самоподписанный", command=self._use_self_signed).pack(side="left")
+
+        users_box = ttk.LabelFrame(tab, text="Пользователи панели", padding=10)
+        users_box.pack(fill="both", expand=True, padx=10, pady=4)
+        buttons = ttk.Frame(users_box, style="Panel.TFrame")
+        buttons.pack(side="bottom", fill="x", pady=(6, 0))
+        for text, command in (("Добавить", lambda: self._web_user_dialog(None)),
+                              ("Изменить", self._edit_selected_web_user),
+                              ("Сбросить пароль", self._reset_web_password),
+                              ("Журнал действий", self._show_web_audit)):
+            ttk.Button(buttons, text=text, command=command).pack(side="left", padx=(0, 6))
+        cols = ("login", "name", "perms", "state")
+        self._web_users_tree = ttk.Treeview(users_box, columns=cols, show="headings", height=5)
+        for col, title, width in (("login", "Логин", 120), ("name", "ФИО", 180),
+                                  ("perms", "Права", 420), ("state", "Состояние", 130)):
+            self._web_users_tree.heading(col, text=title)
+            self._web_users_tree.column(col, width=width)
+        self._web_users_tree.pack(fill="both", expand=True)
+        self._web_users_tree.bind("<Double-1>", lambda _e: self._edit_selected_web_user())
+        self._web_users = {}
+        self._load_web_form()
+        self._refresh_web_users()
+
+    def _load_web_form(self):
+        cfg = web_settings.current()
+        self._web_enabled_var.set(cfg["web_enabled"])
+        self._web_port_var.set(str(cfg["web_port"]))
+        self._web_cert_var.set(f"Сертификат: {cfg['web_cert']}" if cfg["web_cert"]
+                               else "Сертификат: самоподписанный (браузер один раз предупредит)")
+
+    def _apply_web_changes(self, changes):
+        changed = self._web_call(web_settings.write, "local", changes)
+        if changed:
+            self._load_web_form()
+            if changed is not True and changed & WEB_KEYS:
+                self._web_status.set("Веб-панель: перезапуск...")
+                self._start_web()
+
+    def _save_web_settings(self):
+        try:
+            port = int(self._web_port_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Веб-панель", "Порт — число от 1 до 65535")
+            return
+        self._apply_web_changes({"web_enabled": bool(self._web_enabled_var.get()), "web_port": port})
+
+    def _choose_web_cert(self):
+        cert = filedialog.askopenfilename(title="Файл сертификата (PEM)", parent=self.root)
+        if not cert:
+            return
+        key = filedialog.askopenfilename(title="Файл закрытого ключа (PEM)", parent=self.root)
+        if not key:
+            return
+        try:
+            web_tls.make_context(cert, key)
+        except (OSError, ssl.SSLError) as error:
+            messagebox.showwarning("Веб-панель", f"Сертификат не подходит: {error}")
+            return
+        self._apply_web_changes({"web_cert": cert, "web_key": key})
+
+    def _use_self_signed(self):
+        self._apply_web_changes({"web_cert": "", "web_key": ""})
+
+    def _refresh_web_users(self):
+        users = self._web_call(web_users.list_users) or []
+        tree = self._web_users_tree
+        tree.delete(*tree.get_children())
+        self._web_users = {}
+        for user in users if users is not True else []:
+            state = ("Отключён" if not user.active else "Ждёт смены пароля" if user.must_change else "Активен")
+            iid = tree.insert("", "end", values=(user.login, user.full_name,
+                                                 ", ".join(PERMISSIONS[p] for p in sorted(user.permissions)
+                                                           if p in PERMISSIONS), state))
+            self._web_users[iid] = user
+
+    def _edit_selected_web_user(self):
+        selected = self._web_users_tree.selection()
+        if not selected:
+            messagebox.showinfo("Веб-панель", "Выберите пользователя в списке")
+            return
+        self._web_user_dialog(self._web_users[selected[0]])
+
+    def _web_user_dialog(self, user):
+        C = self.C
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Пользователь панели")
+        dlg.configure(bg=C["bg_panel"])
+        dlg.transient(self.root)
+        dlg.wait_visibility(dlg)
+        dlg.grab_set()
+        body = ttk.Frame(dlg, style="Panel.TFrame", padding=14)
+        body.pack(fill="both", expand=True)
+        login_var = tk.StringVar(value=user.login if user else "")
+        name_var = tk.StringVar(value=user.full_name if user else "")
+        pass_var = tk.StringVar()
+        fields = [("Логин", login_var, {}), ("ФИО", name_var, {})]
+        if user is None:
+            fields.append(("Начальный пароль (от 8 символов)", pass_var, {"show": "*"}))
+        for row, (label, var, extra) in enumerate(fields):
+            ttk.Label(body, text=label, style="Panel.TLabel").grid(row=row, column=0, sticky="w", pady=3)
+            entry = ttk.Entry(body, textvariable=var, width=30, **extra)
+            entry.grid(row=row, column=1, sticky="we", pady=3)
+            if user is not None and var is login_var:
+                entry.state(["disabled"])
+        perms = {}
+        box = ttk.LabelFrame(body, text="Права", padding=8)
+        box.grid(row=len(fields), column=0, columnspan=2, sticky="we", pady=6)
+        for n, (code, title) in enumerate(PERMISSIONS.items()):
+            perms[code] = tk.BooleanVar(value=(code in user.permissions) if user else code == "view")
+            ttk.Checkbutton(box, text=title, variable=perms[code]).grid(row=n // 2, column=n % 2, sticky="w", padx=4)
+        active_var = tk.BooleanVar(value=user.active if user else True)
+        ttk.Checkbutton(body, text="Учётная запись активна", variable=active_var).grid(
+            row=len(fields) + 1, column=0, columnspan=2, sticky="w")
+
+        def save():
+            chosen = [code for code, var in perms.items() if var.get()]
+            if user is None:
+                done = self._web_call(web_users.create_user, "local", login_var.get().strip(), name_var.get().strip(),
+                                      pass_var.get(), chosen)
+            else:
+                done = self._web_call(web_users.update_user, "local", user.id, name_var.get().strip(), chosen,
+                                      bool(active_var.get()))
+            if done:
+                dlg.destroy()
+                self._refresh_web_users()
+
+        btns = ttk.Frame(body, style="Panel.TFrame")
+        btns.grid(row=len(fields) + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Сохранить", command=save).pack(side="left", padx=4)
+        ttk.Button(btns, text="Отмена", command=dlg.destroy).pack(side="left")
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+    def _reset_web_password(self):
+        selected = self._web_users_tree.selection()
+        if not selected:
+            messagebox.showinfo("Веб-панель", "Выберите пользователя в списке")
+            return
+        user = self._web_users[selected[0]]
+        password = simpledialog.askstring(
+            "Сброс пароля", f"Новый пароль для {user.login} (от 8 символов).\n"
+            "При входе пользователь должен будет сменить его.", show="*", parent=self.root)
+        if password is not None and self._web_call(web_users.reset_password, "local", user.id, password,
+                                                    ok="Пароль сброшен"):
+            self._refresh_web_users()
+
+    def _show_web_audit(self):
+        C = self.C
+        win = tk.Toplevel(self.root)
+        win.title("Журнал действий веб-панели")
+        win.configure(bg=C["bg_app"])
+        win.transient(self.root)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        win.geometry(f"{sw - 80}x{sh - 120}+40+60")
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill="x")
+        login_var, since_var, until_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        for label, var in (("Пользователь", login_var), ("С (ГГГГ-ММ-ДД)", since_var), ("По", until_var)):
+            ttk.Label(bar, text=label).pack(side="left", padx=(8, 4))
+            ttk.Entry(bar, textvariable=var, width=12).pack(side="left")
+        cols = ("at", "login", "ip", "action", "target", "details")
+        tree = ttk.Treeview(win, columns=cols, show="headings")
+        for col, title, width in (("at", "Время", 150), ("login", "Пользователь", 110), ("ip", "Адрес", 110),
+                                  ("action", "Действие", 150), ("target", "Объект", 260), ("details", "Подробности", 300)):
+            tree.heading(col, text=title)
+            tree.column(col, width=width)
+        tree.pack(fill="both", expand=True, padx=8)
+
+        def load():
+            since, until = since_var.get().strip(), until_var.get().strip()
+            entries = self._web_call(web_audit.find, login_var.get().strip(),
+                                     since and f"{since}T00:00:00", until and f"{until}T23:59:59")
+            tree.delete(*tree.get_children())
+            for e in entries if isinstance(entries, list) else []:
+                tree.insert("", "end", values=(e.at.replace("T", " "), e.login, e.ip, e.action, e.target, e.details))
+
+        ttk.Button(bar, text="Показать", command=load).pack(side="left", padx=8)
+        ttk.Button(bar, text="Закрыть", command=win.destroy).pack(side="right")
+        win.bind("<Escape>", lambda _e: win.destroy())
+        load()
 
     def _fmt_size(self, b):
         for unit in ("B", "KB", "MB", "GB", "TB"):

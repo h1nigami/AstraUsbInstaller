@@ -75,7 +75,7 @@ class ServerTest(WebDb):
         self.add_device(1, "Петров")
         auth.ensure_admin(self.conn, "exitpass1")
         self.panel = WebPanel(get_root=lambda: self.root,
-                              bays_source=lambda: [BayState(1, 1, "1", "Петров", "copying", 46, "", "sdb")])
+                              bays_source=lambda: [BayState(1, 1, "1", "", "copying", 46, "", "sdb")])
         self.panel.start(0, self.cert, self.key, host="127.0.0.1")
         self.addCleanup(self.panel.stop)
         self.admin = self.logged_admin()
@@ -116,7 +116,7 @@ class ServerTest(WebDb):
 
     def test_bays_and_page(self):
         resp, body = self.admin.get("/api/bays")
-        self.assertEqual(body["bays"][0]["percent"], 46)
+        self.assertEqual((body["bays"][0]["percent"], body["bays"][0]["person"]), (46, "Петров"))
         resp, html = self.admin.get("/", raw=True)
         self.assertEqual(resp.status, 200)
         self.assertIn(b"<!doctype html>", html.lower())

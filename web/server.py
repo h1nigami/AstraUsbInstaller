@@ -66,7 +66,9 @@ def _bays(p, h, conn, user, q):
         disk = None
     count = settings.current()["bay_count"]
     states = p.bays_source() or []
-    return {"bays": [asdict(s) for s in states], "count": max(count, len(states)), "disk": disk}
+    persons = dict(conn.execute("SELECT id, person FROM devices"))  # ФИО сотрудника, закреплённого за регистратором
+    bays = [{**asdict(s), "person": persons.get(s.device_id) or s.person} for s in states]
+    return {"bays": bays, "count": max(count, len(states)), "disk": disk}
 
 
 def _search(p, h, conn, user, q):
@@ -176,9 +178,9 @@ def _settings_save(p, h, conn, user, b):
                 raise Invalid(f"Сертификат не подходит: {error}") from None
     changed = settings.write(conn, user, h.ip, changes)
     restart = bool(changed & {"web_port", "web_cert", "web_key", "web_enabled"})
-    if restart and p.on_settings_changed:
-        # Ответ должен уйти по старому соединению, перезапуск — после.
-        threading.Timer(0.5, p.on_settings_changed).start()
+    if changed and p.on_settings_changed:
+        # Ответ должен уйти по старому соединению, применение (и перезапуск) — после.
+        threading.Timer(0.5, p.on_settings_changed, args=(changed,)).start()
     return {"changed": sorted(changed), "restart": restart}
 
 
