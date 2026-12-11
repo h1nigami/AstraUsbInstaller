@@ -158,6 +158,9 @@ $SUDO mkdir -p "$APP_DIR"
 $SUDO cp "$SRC_DIR/main.py" "$SRC_DIR/gui.py" "$SRC_DIR/usb_monitor.py" \
          "$SRC_DIR/updater.py" "$SRC_DIR/start_native.sh" "$APP_DIR/"
 $SUDO chmod 755 "$APP_DIR/start_native.sh"
+# Веб-панель: каталог заменяется целиком, чтобы не оставались удалённые файлы.
+$SUDO rm -rf "$APP_DIR/web"
+$SUDO cp -r "$SRC_DIR/web" "$APP_DIR/web"
 
 # VERSION приезжает в архиве релиза. При установке из git-клона его нет —
 # собираем из тега, чтобы в Настройках было видно, что именно стоит.
@@ -178,6 +181,12 @@ fi
 # приложения, его кладём/обновляем всегда (GUI ищет data/LOGO-1.png рядом
 # с gui.py).
 $SUDO mkdir -p "$APP_DIR/data" "$APP_DIR/USB_Backups"
+# Здесь лежит закрытый ключ сертификата веб-панели.
+$SUDO install -d -m 700 "$APP_DIR/data/web"
+if ! command -v openssl >/dev/null 2>&1; then
+    echo "ВНИМАНИЕ: openssl не найден. Веб-панель не создаст сертификат и не запустится,"
+    echo "          пока не установлен openssl или не указан свой сертификат на станции."
+fi
 if [ -f "$SRC_DIR/data/LOGO-1.png" ]; then
     $SUDO cp "$SRC_DIR/data/LOGO-1.png" "$APP_DIR/data/LOGO-1.png"
 else

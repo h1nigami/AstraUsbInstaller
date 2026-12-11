@@ -62,6 +62,13 @@ Four top-level modules:
 - Exit is password-protected: the header has a visible "⏻ Выход" button (only way out in fullscreen kiosk mode, since the window has no close button); it calls `_on_close()`, a modal password dialog that on success runs `stop_event.set()` + `root.destroy()`. Same dialog is bound to `WM_DELETE_WINDOW`.
 - Password stored in `data/config.json`; default `exit`; also reads `APP_EXIT_PASSWORD` env var on first run; change via Настройки tab (`_change_password`). The Настройки tab also configures the backup destination, lock timeout, and auto-cleanup of old videos.
 
+**`web/`**: веб-панель по HTTPS в процессе GUI, только стандартная библиотека.
+- Слои: `models/` (dataclass), `repositories/` (SQL, таблицы `web_users`, `file_notes`, `employees`, `audit` и столбец `devices.employee_id`, миграции в `db.migrate`), `services/` (права через `auth.require`, проверки, запись в журнал), `server.py` (`WebPanel`: `ThreadingHTTPServer`, TLS на каждое соединение, редирект с 80 при порте 443), `static/` (HTML, CSS, ES-модули без сборки, строгий CSP без inline).
+- Права пользователя хранятся списком кодов из `web.models.user.PERMISSIONS`. `admin` создаётся с паролем выхода и `must_change`, но только если пароль не `exit` и не короче 8 символов (иначе первого пользователя заводят на станции); до смены пароля доступны только `/api/me`, `/api/password`, `/api/logout`. Сессия в cookie `Secure; HttpOnly; SameSite=Strict`, POST только с JSON и `X-Requested-With: fetch`, блокировка входа после 5 ошибок.
+- Ключ архива файла считается через `usb_monitor._archive_key`. `archive.resolve` пускает только пути внутри `DeviceN` без символических ссылок. `usb_monitor.kept_archive_keys()` защищает отмеченные файлы от `reclaim_space`, `cleanup_old_backup_videos` и стирания из панели.
+- GUI публикует снимок плиток через `web.services.bays.publish(_bay_states(...))`; номер гнезда равен номеру плитки, ФИО `/api/bays` берёт из `devices.person`. Настройки, изменённые в панели, приходят в GUI через `on_settings_changed(changed)` и применяются без перезапуска.
+- Конфиг: `web_enabled` (по умолчанию `true`), `web_port` (443), `web_cert`/`web_key` (пусто: самоподписанный в `data/web/`, нужен `openssl`).
+
 **`main.py`** — entry point; launches GUI if `$DISPLAY` is set or on Windows, otherwise falls back to headless `monitor_usb()`.
 
 **`updater.py`**: обновление вручную или с флешки через отдельную службу `astra-usb-update.service`. Автоматический запуск отключён. Отдельная служба позволяет завершить установку при перезапуске GUI.

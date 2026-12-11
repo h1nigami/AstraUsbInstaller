@@ -68,6 +68,8 @@ _DEST_CFG_KEYS = (_DEST_CFG_RELPATH, _DEST_CFG_UUID, _DEST_CFG_SERIAL)
 
 VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".mpg", ".mpeg",
               ".m4v", ".3gp", ".ts", ".flv", ".webm", ".m2ts", ".vob", ".mts"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".webp", ".heic", ".raw", ".cr2", ".nef"}
+DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".odt", ".ods"}
 
 
 class DeviceLost(OSError):
@@ -1097,6 +1099,7 @@ def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None
     with operation_guard(exclusive=True):
         with _maintenance_archive(dest_base or get_dest_base()) as directory:
             archive_device = os.stat(directory).st_dev
+            kept = kept_archive_keys()
             for path in _device_archive_paths(directory, device_id):
                 for root, _dirs, files in os.walk(path):
                     with _archive_directory(root) as opened:
@@ -1104,6 +1107,8 @@ def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None
                             raise OSError("В папке устройства смонтирован другой диск")
                         for name in files:
                             if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
+                                continue
+                            if _archive_key(os.path.relpath(os.path.join(root, name), directory)) in kept:
                                 continue
                             fp = os.path.join(opened, name)
                             info = os.stat(fp, follow_symlinks=False)
@@ -1906,6 +1911,24 @@ _reclaim_lock = threading.Lock()
 _cyclic_protected = {}
 
 
+def kept_archive_keys(db_path=None):
+    """Ключи файлов с отметкой «не стирать» из веб-панели; без таблицы — пусто.
+
+    Если базу не прочитать, бросает OSError: стирать вслепую нельзя, а
+    вызывающие уже считают OSError поводом ничего не удалять.
+    """
+    try:
+        conn = _connect(db_path)
+        try:
+            return {_archive_key(row[0]) for row in conn.execute("SELECT path FROM file_notes WHERE keep = 1")}
+        finally:
+            conn.close()
+    except sqlite3.Error as error:
+        if "no such table" in str(error):
+            return set()
+        raise OSError(f"Отметки «не стирать» недоступны: {error}") from error
+
+
 def _cyclic_enabled():
     cfg = _load_config()
     return bool(cfg.get("cyclic_enabled")) and not cfg.get("_config_unreadable")
@@ -1950,6 +1973,7 @@ def reclaim_space(archive_root, need):
             # архив заново; если и так медленно — кешировать список кандидатов.
             target = need + CYCLIC_RESERVE_BYTES
             archive_device = os.stat(archive_root).st_dev
+            kept = kept_archive_keys()
             candidates = []
             for path in _device_archive_paths(archive_root):
                 for root, _dirs, files in os.walk(path):
@@ -1961,8 +1985,9 @@ def reclaim_space(archive_root, need):
                             info = os.stat(fp, follow_symlinks=False)
                         except OSError:
                             continue  # файл удалили во время обхода
+                        key = _archive_key(os.path.relpath(fp, archive_root))
                         if (stat.S_ISREG(info.st_mode) and info.st_dev == archive_device
-                                and _archive_key(os.path.relpath(fp, archive_root)) not in _cyclic_protected):
+                                and key not in _cyclic_protected and key not in kept):
                             candidates.append((info.st_mtime, fp, info.st_size))
             candidates.sort()
             freed = removed = 0

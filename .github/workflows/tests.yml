@@ -25,6 +25,7 @@ jobs:
       - name: Проверить Python
         run: |
           python -m py_compile gui.py usb_monitor.py main.py updater.py
+          python -m compileall -q web
           python -m unittest discover -s tests -v
       - name: Проверить установку и запуск
         run: |

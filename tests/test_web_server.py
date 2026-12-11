@@ -1,0 +1,231 @@
+"""HTTPS-сервер панели на порту 0: вход, права, Range, zip, параллельные клиенты."""
+
+import http.client
+import io
+import json
+import os
+import shutil
+import socket
+import ssl
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from tests.test_web_repositories import WebDb
+from web.models.bay import BayState
+from web.services import auth
+
+_CTX = ssl._create_unverified_context()
+
+
+class Client:
+    def __init__(self, port):
+        self.port = port
+        self.cookie = ""
+
+    def request(self, method, path, body=None, headers=None, raw=False):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=_CTX, timeout=10)
+        hdrs = {"X-Requested-With": "fetch", "Content-Type": "application/json"}
+        if self.cookie:
+            hdrs["Cookie"] = self.cookie
+        hdrs.update(headers or {})
+        conn.request(method, path, json.dumps(body).encode() if body is not None else None, hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        cookie = resp.getheader("Set-Cookie")
+        if cookie:
+            self.cookie = cookie.split(";")[0]
+        return resp, (data if raw else (json.loads(data) if data else None))
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body, **kw):
+        return self.request("POST", path, body, **kw)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "нужен openssl")
+class ServerTest(WebDb):
+    @classmethod
+    def setUpClass(cls):
+        from web import tls
+        cls.certdir = tempfile.TemporaryDirectory()
+        cls.cert, cls.key = tls.ensure_self_signed(cls.certdir.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.certdir.cleanup()
+
+    def setUp(self):
+        super().setUp()
+        from web.server import WebPanel
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        os.makedirs(os.path.join(self.root, "Device1"))
+        with open(os.path.join(self.root, "Device1", "a.mp4"), "wb") as f:
+            f.write(b"0123456789")
+        with open(os.path.join(self.root, "Device1", "big.mp4"), "wb") as f:
+            f.write(os.urandom(4 * 1024 * 1024))
+        self.add_device(1, "Петров")
+        auth.ensure_admin(self.conn, "exitpass1")
+        self.panel = WebPanel(get_root=lambda: self.root,
+                              bays_source=lambda: [BayState(1, 1, "1", "", "copying", 46, "", "sdb")])
+        self.panel.start(0, self.cert, self.key, host="127.0.0.1")
+        self.addCleanup(self.panel.stop)
+        self.admin = self.logged_admin()
+
+    def logged_admin(self):
+        c = Client(self.panel.port)
+        resp, body = c.post("/api/login", {"login": "admin", "password": "exitpass1"})
+        self.assertEqual(resp.status, 200, body)
+        resp, _ = c.post("/api/password", {"old": "exitpass1", "new": "adminpass1"})
+        self.assertEqual(resp.status, 200)
+        return c
+
+    def user(self, perms):
+        self.admin.post("/api/users", {"login": "ivan", "full_name": "", "password": "startpass",
+                                       "permissions": perms})
+        c = Client(self.panel.port)
+        c.post("/api/login", {"login": "ivan", "password": "startpass"})
+        c.post("/api/password", {"old": "startpass", "new": "newpass12"})
+        return c
+
+    def test_login_sets_secure_cookie(self):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.panel.port, context=_CTX)
+        conn.request("POST", "/api/login", json.dumps({"login": "admin", "password": "adminpass1"}),
+                     {"X-Requested-With": "fetch", "Content-Type": "application/json"})
+        cookie = conn.getresponse().getheader("Set-Cookie")
+        conn.close()
+        for part in ("Secure", "HttpOnly", "SameSite=Strict"):
+            self.assertIn(part, cookie)
+
+    def test_api_without_session_is_401(self):
+        resp, _ = Client(self.panel.port).get("/api/bays")
+        self.assertEqual(resp.status, 401)
+
+    def test_post_without_header_is_rejected(self):
+        resp, _ = self.admin.post("/api/notes/keep", {"keys": ["Device1/a.mp4"], "keep": True},
+                                  headers={"X-Requested-With": ""})
+        self.assertEqual(resp.status, 403)
+
+    def test_negative_content_length_is_rejected(self):
+        # Иначе rfile.read(-1) читает до конца соединения и раздувает память станции.
+        raw = _CTX.wrap_socket(socket.create_connection(("127.0.0.1", self.panel.port), timeout=5))
+        raw.sendall(b"POST /api/logout HTTP/1.1\r\nHost: x\r\nX-Requested-With: fetch\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: -1\r\n\r\n{}")
+        self.assertIn(b" 400 ", raw.recv(100))
+        raw.close()
+
+    def test_connections_are_capped(self):
+        from web import server as server_mod
+        self.assertEqual(server_mod._Redirect.timeout, 10)
+        self.panel.stop()
+        with mock.patch.object(server_mod._TLSServer, "MAX_CONNECTIONS", 1):
+            self.panel.start(0, self.cert, self.key, host="127.0.0.1")
+        held = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
+        self.addCleanup(held.close)
+        extra = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
+        self.addCleanup(extra.close)
+        self.assertEqual(extra.recv(10), b"")  # лишнее соединение сразу закрыто
+
+    def test_bays_and_page(self):
+        resp, body = self.admin.get("/api/bays")
+        self.assertEqual((body["bays"][0]["percent"], body["bays"][0]["person"]), (46, "Петров"))
+        resp, html = self.admin.get("/", raw=True)
+        self.assertEqual(resp.status, 200)
+        self.assertIn(b"<!doctype html>", html.lower())
+
+    def test_view_only_user_cannot_download_or_delete(self):
+        ivan = self.user(["view"])
+        self.assertEqual(ivan.get("/api/file?key=Device1/a.mp4&download=1", raw=True)[0].status, 403)
+        self.assertEqual(ivan.post("/api/delete", {"keys": ["Device1/a.mp4"]})[0].status, 403)
+        self.assertEqual(ivan.get("/api/file?key=Device1/a.mp4", raw=True)[0].status, 200)
+        self.assertEqual(ivan.get("/api/users")[0].status, 403)
+
+    def test_range_requests(self):
+        resp, data = self.admin.get("/api/file?key=Device1/a.mp4", headers={"Range": "bytes=2-"}, raw=True)
+        self.assertEqual((resp.status, resp.getheader("Content-Range"), data), (206, "bytes 2-9/10", b"23456789"))
+        resp, data = self.admin.get("/api/file?key=Device1/a.mp4", headers={"Range": "bytes=1-3"}, raw=True)
+        self.assertEqual((resp.status, data), (206, b"123"))
+        resp, _ = self.admin.get("/api/file?key=Device1/a.mp4", headers={"Range": "bytes=20-"}, raw=True)
+        self.assertEqual(resp.status, 416)
+        resp, _ = self.admin.get("/api/file?key=../x", raw=True)
+        self.assertEqual(resp.status, 404)
+
+    def test_zip_streams(self):
+        resp, data = self.admin.post("/api/zip", {"keys": ["Device1/a.mp4"]}, raw=True)
+        self.assertEqual(resp.status, 200)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(z.read("Device1/a.mp4"), b"0123456789")
+
+    def test_two_clients_in_parallel(self):
+        errors = []
+
+        def download():
+            try:
+                resp, data = self.admin.get("/api/file?key=Device1/big.mp4&download=1", raw=True)
+                assert resp.status == 200 and len(data) == 4 * 1024 * 1024
+            except Exception as e:  # noqa: BLE001 — собираем для проверки в основном потоке
+                errors.append(e)
+
+        def poll():
+            try:
+                for _ in range(20):
+                    assert self.admin.get("/api/bays")[0].status == 200
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=f) for f in (download, download, poll)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+
+    def test_restart_on_busy_port_keeps_old(self):
+        busy = socket.socket()
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        self.addCleanup(busy.close)
+        old = self.panel.port
+        with self.assertRaises(OSError):
+            self.panel.restart(busy.getsockname()[1], self.cert, self.key)
+        self.assertEqual(self.panel.port, old)
+        self.assertEqual(self.admin.get("/api/me")[0].status, 200)
+
+    def test_bad_certificate_keeps_old(self):
+        bad = os.path.join(self.root, "bad.pem")
+        with open(bad, "w") as f:
+            f.write("not a cert")
+        with self.assertRaises((ssl.SSLError, OSError)):
+            self.panel.restart(0, bad, bad)
+        self.assertEqual(self.admin.get("/api/me")[0].status, 200)
+
+    def test_security_headers_present(self):
+        resp, _ = self.admin.get("/api/me")
+        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertIn("default-src 'self'", resp.getheader("Content-Security-Policy"))
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+
+    def test_keep_comment_and_delete_flow(self):
+        self.admin.post("/api/notes/keep", {"keys": ["Device1/a.mp4"], "keep": True})
+        self.admin.post("/api/notes/comment", {"keys": ["Device1/a.mp4"], "text": "жалоба"})
+        resp, body = self.admin.post("/api/delete", {"keys": ["Device1/a.mp4", "Device1/big.mp4"]})
+        self.assertEqual(body, {"deleted": 1, "kept": 1, "missing": 0, "failed": 0})
+        _resp, found = self.admin.get("/api/search?text=a.mp4")
+        self.assertEqual([(f["key"], f["keep"], f["comment"]) for f in found["files"]],
+                         [("Device1/a.mp4", True, "жалоба")])
+        _resp, log = self.admin.get("/api/audit")
+        self.assertIn("delete", [e["action"] for e in log["entries"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
