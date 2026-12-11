@@ -2213,8 +2213,11 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                         code = e.errno     if isinstance(e, OSError) else None
                         if code in _LOST_DEVICE_ERRNOS:
                             lost_in_row += 1
-                        elif code in _GONE_ERRNOS and _source_gone(src_root):
-                            lost_in_row += 1
+                        elif code in _GONE_ERRNOS:
+                            # Каталог мёртвой карты ещё отвечает из кэша ядра,
+                            # поэтому «нет файла» счёт не обнуляет.
+                            if _source_gone(src_root):
+                                lost_in_row += 1
                         else:
                             lost_in_row = 0
                         if lost_in_row >= IO_ERRORS_TO_GIVE_UP:
@@ -2225,6 +2228,11 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
         except OSError as error:
             failed += sum(1 for name in files if name not in SERVICE_ID_FILES)
             print(f"  Не удалось записать в {dest_dir}: {error}", flush=True)
+    # Карту сбросило шиной на последних файлах, и до порога отказов не дошло.
+    # Это тоже потеря: ждём возвращения карты. Если карта на месте, она
+    # «вернётся» сразу и сбойные файлы просто прочитаются ещё раз.
+    if lost_in_row:
+        raise DeviceLost(f"{src_root}: отказы чтения на последних файлах")
     if walk_errors:
         failed += len(walk_errors)
         print(f"  Обход источника прерван: {walk_errors[0]}", flush=True)

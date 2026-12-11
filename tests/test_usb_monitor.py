@@ -284,6 +284,49 @@ class SourceGoneTest(BusResetTest):
                     um._copy_files(src, dst, "20260918_120000", 1, 0, 0,
                                    None, None, time.time())
 
+    def test_card_lost_on_last_files_is_still_lost(self):
+        # Хаб моргнул, когда оставалось меньше IO_ERRORS_TO_GIVE_UP файлов:
+        # это тоже потеря карты, а не «не скопировано N файлов».
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            self._card(src, 3)
+            dcim = os.path.join(src, "DCIM")
+            state = {"n": 0}
+            real_copy = um._copy_archive_file
+
+            def fake_copy2(a, b, *args, **kwargs):
+                state["n"] += 1
+                if state["n"] == 1:
+                    return real_copy(a, b, *args, **kwargs)
+                if os.path.isdir(dcim):
+                    um.shutil.rmtree(dcim)
+                raise OSError(errno.EIO, "Input/output error")
+
+            with mock.patch.object(um, "_copy_archive_file", fake_copy2):
+                with self.assertRaises(um.DeviceLost):
+                    um._copy_files(src, dst, "20260918_120000", 1, 0, 0,
+                                   None, None, time.time())
+
+    def test_mixed_errors_after_bus_reset_mean_lost_card(self):
+        # Так было на стенде: «ввод-вывод», «нет файла», «ввод-вывод», а каталог
+        # мёртвой карты ещё читается из кэша. Ошибка не должна обнулить счёт.
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            names = self._card(src, 4)
+            state = {"n": 0}
+            real_copy = um._copy_archive_file
+
+            def fake_copy2(a, b, *args, **kwargs):
+                state["n"] += 1
+                if state["n"] == 1:
+                    return real_copy(a, b, *args, **kwargs)
+                if state["n"] == 3:
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", a)
+                raise OSError(errno.EIO, "Input/output error")
+
+            with mock.patch.object(um, "_copy_archive_file", fake_copy2):
+                with self.assertRaises(um.DeviceLost):
+                    um._copy_files(src, dst, "20260918_120000", 1, 0, 0,
+                                   None, None, time.time())
+
     def test_missing_single_file_does_not_abort(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
             names = self._card(src, 10)
