@@ -30,6 +30,11 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(um._usb_device_dir(os.path.join(disk, "sdb1")), usb)
             self.assertIsNone(um._usb_device_dir(os.path.join(root, "devices", "pci0", "sda")))
 
+    def test_usb_device_dir_stops_at_filesystem_root(self):
+        # На Windows корень диска — свой же родитель; подъём не должен зациклиться.
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(um._usb_device_dir(os.path.join(root, "a", "b")))
+
     def test_release_deauthorizes_recorder(self):
         with tempfile.TemporaryDirectory() as root:
             usb, disk = _fake_sys(root)
