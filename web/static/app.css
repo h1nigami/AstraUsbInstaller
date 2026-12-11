@@ -84,8 +84,11 @@ label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--f
 .tab.on { color: #fff; }
 .pill { position: absolute; top: 8px; height: calc(100% - 8px); background: var(--accent); border-radius: 6px 6px 0 0; transition: left .35s var(--ease), width .35s var(--ease); }
 .view { flex: 1; overflow: auto; padding: 16px 18px 90px; position: relative; }
-.page { animation: pagein .35s var(--ease); max-width: 1400px; margin: 0 auto; }
-.page.wide { max-width: none; }
+.page { animation: pagein .35s var(--ease); }
+/* На широком экране карточки настроек рядом, кнопка сохранения под ними */
+.settings { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 14px; align-items: start; overflow-wrap: anywhere; }
+@media (min-width: 1200px) { .settings { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+.settings > .row { grid-column: 1 / -1; }
 @keyframes pagein { from { opacity: 0; transform: translateY(6px); } }
 .ptabs { display: none; }
 

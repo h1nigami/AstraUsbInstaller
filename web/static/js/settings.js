@@ -3,7 +3,7 @@ import * as api from "./api.js";
 import { el, page, field, guard, toast, confirmDialog } from "./ui.js";
 
 export function mount(view) {
-  const box = el("div");
+  const box = el("div", { class: "settings" });
   view.append(page(box));
 
   async function load() {

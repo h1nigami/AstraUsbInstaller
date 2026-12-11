@@ -42,11 +42,9 @@ export function mount(view) {
   const bar = el("div", { class: "bar" }, fill);
   const grid = el("div", { class: "grid" });
   const overflow = el("p", { class: "muted", hidden: true });
-  const wide = page(
+  view.append(page(
     el("div", { class: "disk" }, el("div", {}, el("small", {}, "Диск архива"), free), bar, used),
-    overflow, grid);
-  wide.classList.add("wide");
-  view.append(wide);
+    overflow, grid));
   const cells = [];
 
   // Ровные ряды, как на станции: 10 гнёзд — два ряда по 5, а не 6 + 4.
