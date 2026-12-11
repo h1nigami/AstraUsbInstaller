@@ -85,6 +85,8 @@ _worker_local = threading.local()
 _submitted_jobs = set()
 _interrupted_devices = set()
 _failed_unmounts = set()
+# Регистраторы, отключённые от шины после копирования: имя раздела → каталог USB в /sys.
+_released = {}
 _foreign_mounts = set()
 
 
@@ -1851,6 +1853,61 @@ def _mount_source(mountpoint):
     return None
 
 
+def _usb_device_dir(block_path):
+    """Каталог USB-устройства в /sys над блочным устройством, или None."""
+    path = os.path.dirname(block_path)
+    while len(path) > 1 and os.path.basename(path) != "devices":
+        if os.path.isfile(os.path.join(path, "idVendor")):  # у интерфейсов его нет
+            return path
+        path = os.path.dirname(path)
+    return None
+
+
+def _release_usb(block_path):
+    """Отключить регистратор от шины после копирования; вернуть его каталог в /sys.
+
+    Вынутый под нагрузкой регистратор заставляет хаб сбрасывать соседние
+    порты. Отключённый заранее (authorized=0, как «Безопасно извлечь») на шине
+    уже не работает. Каталог устройства пропадает только при физическом
+    извлечении, по нему станция узнаёт, что регистратор вынули.
+    """
+    parent = os.path.dirname(block_path)
+    disk = block_path if os.path.basename(parent) == "block" else parent
+    name = os.path.basename(disk)
+    try:
+        parts = [entry for entry in os.listdir(disk) if entry.startswith(name)]
+    except OSError:
+        return None
+    # ponytail: карта с несколькими разделами остаётся на шине, иначе оборвётся копирование соседнего раздела.
+    if len(parts) > 1:
+        return None
+    usb = _usb_device_dir(block_path)
+    if usb is None:
+        return None
+    try:
+        with open(os.path.join(usb, "authorized"), "w") as f:
+            f.write("0")
+    except OSError as error:
+        print(f"  Не удалось отключить {usb} от шины: {error}", flush=True)
+        return None
+    print(f"  Регистратор отключён от шины, можно извлекать: {os.path.basename(usb)}", flush=True)
+    return usb
+
+
+def _pulled(waiting):
+    """Ключи отпущенных регистраторов, которые уже вынули или вернул сброс хаба."""
+    gone = []
+    for key, usb in waiting.items():
+        try:
+            with open(os.path.join(usb, "authorized")) as f:
+                if f.read().strip() == "0":
+                    continue
+        except OSError:
+            pass
+        gone.append(key)
+    return gone
+
+
 def _unmount(mountpoint):
     # Точку уже сняли — например, уборка после отключения, пока воркер ждал карту.
     if os.path.ismount(mountpoint):
@@ -2235,11 +2292,22 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
             except sqlite3.Error:
                 return str(device_id)
 
-        def _emit(state, current=0, total=0, msg=""):
+        def _emit(state, current=0, total=0, msg="", name=None):
             if state == "done":
                 _worker_local.completed = True
             if progress_queue is not None:
-                progress_queue.put_nowait((device_id, _label(), state, current, total, msg, devname))
+                progress_queue.put_nowait((device_id, _label(), state, current, total, msg, name or devname))
+
+        def _emit_done(current, total):
+            """«Готово» и отключение регистратора от шины, чтобы его извлечение не сбило соседей."""
+            usb = _release_usb(os.path.realpath(f"/sys/class/block/{devname}")) if is_linux and should_unmount else None
+            if usb is None:
+                _emit("done", current, total, f"Готово: ID {_label()}")
+                return
+            with _operations_lock:
+                _released[devname] = usb
+            _emit("done", current, total, f"Готово: ID {_label()}. Можно извлекать",
+                  name=f"usb:{os.path.basename(usb)}")
 
         def _still_same_device():
             try:
@@ -2310,7 +2378,7 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
                 _emit("error", 0, 0, "Не удалось размонтировать носитель")
                 return device_id, 0, 0
             msg = f"{friendly}: файлов нет"
-            _emit("done", 0, 0, f"Готово: ID {_label()}")
+            _emit_done(0, 0)
             if USE_RICH and progress_obj:
                 progress_obj.update(task_id, description=f"[yellow]{msg}", total=1, completed=1)
             else:
@@ -2419,7 +2487,6 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
             _emit("error", copied_bytes, total_bytes, "Носитель сменился, файлы сохранены")
         else:
             msg = f"{friendly}: готово, скопировано файлов: {copied_files}, {_format_size(copied_bytes)}"
-            _emit("done", copied_bytes, total_bytes, f"Готово: ID {_label()}")
 
         if USE_RICH and progress_obj:
             color = "red" if failed or not same_device else "yellow" if stopped else "green"
@@ -2439,6 +2506,9 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
             print(f"  Сеанс не записан в базу: {error}", flush=True)
             _emit("error", copied_bytes, total_bytes,
                   "Копия сделана, но не записана в базу")
+        else:
+            if not (failed or stopped or not same_device):
+                _emit_done(copied_bytes, total_bytes)
 
         return device_id, copied_files, copied_bytes
     finally:
@@ -2620,7 +2690,10 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
     # Когда из опроса пропала вся линейка разом; None — шина в порядке.
     bus_glitch_since = None
 
-    def _forget(dev):
+    # Отпущенные с шины регистраторы: ключ плитки → каталог в /sys. Ждём, пока вынут.
+    waiting_pull = {}
+
+    def _forget(dev, notify=True):
         """Подтвердить отключение: забыть устройство и сообщить интерфейсу."""
         with _operations_lock:
             _interrupted_devices.discard(dev)
@@ -2631,6 +2704,8 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
             known.pop(dev, None)
         else:
             known.discard(dev)
+        if not notify:
+            return
         dn = os.path.basename(dev)
         print(f"  Устройство отключено: {dn}", flush=True)
         if is_linux:
@@ -2648,6 +2723,21 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
             done = [dev for dev, f in active.items() if f.done()]
             for dev in done:
                 active.pop(dev)  # ошибки воркера уже записал и показал _run
+
+            # Отпущенный регистратор пропадает из опроса — это не отключение:
+            # плитка «Готово» ждёт, пока его вынут на самом деле.
+            with _operations_lock:
+                released = dict(_released)
+                _released.clear()
+            for dev, usb in released.items():
+                waiting_pull[f"usb:{os.path.basename(usb)}"] = usb
+                if dev in known:
+                    _forget(dev, notify=False)
+            for key in _pulled(waiting_pull):
+                waiting_pull.pop(key)
+                print(f"  Отпущенный регистратор извлечён: {key}", flush=True)
+                if progress_queue is not None:
+                    progress_queue.put_nowait(("_removed_", key, "", 0, 0, "", ""))
 
             now_t = time.time()
             try:
