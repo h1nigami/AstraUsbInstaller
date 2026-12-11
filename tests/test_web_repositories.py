@@ -17,14 +17,21 @@ class WebDb(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        patcher = mock.patch.object(um, "DB_PATH", os.path.join(tmp.name, "devices.db"))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (("DB_PATH", os.path.join(tmp.name, "devices.db")),
+                            ("_CONFIG_PATH", os.path.join(tmp.name, "config.json"))):
+            patcher = mock.patch.object(um, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         um._init_db().close()
         from web.repositories import db
         self.conn = db.connect()
         self.addCleanup(self.conn.close)
         db.migrate(self.conn)
+
+    def test_config_is_isolated(self):
+        # Настройки из тестов не должны попадать в data/config.json разработчика или станции.
+        self.assertNotEqual(os.path.dirname(um._CONFIG_PATH),
+                            os.path.join(os.path.dirname(os.path.abspath(um.__file__)), "data"))
 
     def add_device(self, device_id, person=""):
         self.conn.execute(
