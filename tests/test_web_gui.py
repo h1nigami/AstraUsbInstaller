@@ -27,11 +27,6 @@ class WebGuiHelpersTest(unittest.TestCase):
                          [(1, 12, "copying"), (3, None, "identifying")])
         self.assertEqual((states[0].percent, states[0].label), (46, "12"))
 
-    def test_panel_addresses(self):
-        self.assertEqual(gui_mod._panel_addresses(["192.168.1.5"], 443), ["https://192.168.1.5"])
-        self.assertEqual(gui_mod._panel_addresses(["192.168.1.5"], 8443), ["https://192.168.1.5:8443"])
-        self.assertEqual(gui_mod._panel_addresses(["192.168.1.5"], None), [])
-
 
 class WebPackagingTest(unittest.TestCase):
     """Без web/ на станции `import gui` падает, и апдейтер откатывает релиз."""

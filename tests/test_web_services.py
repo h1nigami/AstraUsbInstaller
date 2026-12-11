@@ -115,6 +115,21 @@ class ServicesTest(WebDb):
         with self.assertRaises(Invalid):
             users.create_user(self.conn, self.admin, "ip", "ivan", "", "1234567", {"view"})
 
+    def test_external_address(self):
+        for good in ("203.0.113.5", "cam.example.ru:8443", ""):
+            settings.write(self.conn, self.admin, "ip", {"web_external": good})
+        for bad in ("http://203.0.113.5", "a b", "cam.ru:99999", "cam.ru/panel"):
+            with self.assertRaises(Invalid):
+                settings.write(self.conn, self.admin, "ip", {"web_external": bad})
+
+    def test_panel_urls(self):
+        self.assertEqual(settings.panel_urls(["192.168.1.5"], 443, "203.0.113.5"),
+                         ["https://203.0.113.5", "https://192.168.1.5"])
+        self.assertEqual(settings.panel_urls(["192.168.1.5"], 8443, "cam.ru"),
+                         ["https://cam.ru:8443", "https://192.168.1.5:8443"])
+        self.assertEqual(settings.panel_urls([], 443, "cam.ru:9000"), ["https://cam.ru:9000"])
+        self.assertEqual(settings.panel_urls(["192.168.1.5"], None, "cam.ru"), [])
+
     def test_user_without_right_is_denied(self):
         users.create_user(self.conn, self.admin, "ip", "ivan", "", "startpass", {"view"})
         ivan = self.login("ivan", "startpass")
@@ -130,8 +145,12 @@ class ServicesTest(WebDb):
                         {"bay_count": 13}):
                 with self.assertRaises(Invalid):
                     settings.write(self.conn, self.admin, "ip", bad)
-            self.assertEqual(settings.write(self.conn, self.admin, "ip", {"web_port": 8443}), {"web_port"})
-            self.assertEqual(settings.read(self.admin)["web_port"], 8443)
+            import socket
+            with socket.socket() as probe:  # свободный порт: 8443 может быть занят запущенной станцией
+                probe.bind(("", 0))
+                port = probe.getsockname()[1]
+            self.assertEqual(settings.write(self.conn, self.admin, "ip", {"web_port": port}), {"web_port"})
+            self.assertEqual(settings.read(self.admin)["web_port"], port)
 
     def test_every_change_is_audited(self):
         before = len(audit_repo.find(self.conn))

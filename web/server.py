@@ -583,5 +583,4 @@ class WebPanel:
     def addresses(self):
         if not self.port:
             return []
-        suffix = "" if self.port == 443 else f":{self.port}"
-        return [f"https://{ip}{suffix}" for ip in tls.local_ips()]
+        return settings.panel_urls(tls.local_ips(), self.port, settings.current()["web_external"])

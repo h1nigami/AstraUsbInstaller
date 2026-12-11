@@ -1,6 +1,7 @@
 """Настройки станции, доступные из панели. Диск архива меняется только на станции."""
 
 import os
+import re
 import socket
 
 import usb_monitor
@@ -11,7 +12,10 @@ DEFAULTS = {
     "bay_count": 10, "lock_timeout_minutes": 10, "auto_cleanup_enabled": False,
     "auto_cleanup_days": 30, "cyclic_enabled": False,
     "web_enabled": True, "web_port": 443, "web_cert": "", "web_key": "",
+    "web_external": "",
 }
+# Белый IP или имя, по которому панель открывают из интернета; станция его сама не знает.
+_EXTERNAL = re.compile(r"[A-Za-z0-9.-]{1,253}(:([1-9][0-9]{0,4}))?")
 
 
 def _int(low, high):
@@ -28,7 +32,18 @@ _VALID = {
     "web_port": _int(1, 65535),
     "web_cert": lambda v: isinstance(v, str),
     "web_key": lambda v: isinstance(v, str),
+    "web_external": lambda v: isinstance(v, str) and (v == "" or bool(_EXTERNAL.fullmatch(v))
+                                                       and int(v.partition(":")[2] or 1) <= 65535),
 }
+
+
+def panel_urls(ips, port, external=""):
+    """Ссылки на панель: внешний адрес первым, затем адреса в сети станции."""
+    if not port:
+        return []
+    suffix = "" if port == 443 else f":{port}"
+    urls = [f"https://{external}{'' if ':' in external else suffix}"] if external else []
+    return urls + [f"https://{ip}{suffix}" for ip in ips]
 
 
 def _check_port_free(port):

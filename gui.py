@@ -3,6 +3,7 @@ import sys
 import usb_monitor
 import platform
 import queue
+import re
 import shutil
 import sqlite3
 import ssl
@@ -147,12 +148,6 @@ def _bay_states(ports, workers_data):
                                "", data.get("state_raw", ""), int(data.get("percent", 0)),
                                str(data.get("message", "")), str(data.get("devname", ""))))
     return states
-
-
-def _panel_addresses(ips, port):
-    if not port:
-        return []
-    return [f"https://{ip}{'' if port == 443 else f':{port}'}" for ip in ips]
 
 
 def _start_update_service(runner=subprocess.run, network_check=updater.has_network,
@@ -2104,10 +2099,7 @@ class App:
                     cert, key = ((cfg["web_cert"], cfg["web_key"]) if cfg["web_cert"] or cfg["web_key"]
                                  else web_tls.ensure_self_signed(WEB_CERT_DIR))
                     self._web.restart(cfg["web_port"], cert, key, host="")
-                    addresses = _panel_addresses(web_tls.local_ips(), self._web.port)
-                    text = "Веб-панель работает: " + (", ".join(addresses) or f"порт {self._web.port}")
-                    if not self._web_users:
-                        text += ". Пользователей ещё нет: добавьте первого ниже"
+                    text = self._web_running_text()
                 except Exception as error:  # noqa: BLE001 — станция работает и без панели
                     print(f"Веб-панель не запущена: {error}", flush=True)
                     text = (f"Веб-панель не запущена: {error}"
@@ -2117,6 +2109,20 @@ class App:
             except (tk.TclError, RuntimeError):
                 pass
         threading.Thread(target=run, daemon=True).start()
+
+    def _web_running_text(self):
+        text = "Веб-панель работает: " + (", ".join(self._web.addresses()) or f"порт {self._web.port}")
+        if not web_settings.current()["web_external"]:
+            text += ". Для входа из интернета впишите внешний адрес и пробросьте порт на роутере"
+        if not self._web_users:
+            text += ". Пользователей ещё нет: добавьте первого ниже"
+        return text
+
+    def _web_external_changed(self):
+        # Внешний адрес только показывается: перезапускать панель ради него не нужно.
+        self._load_web_form()
+        if self._web.port:
+            self._web_status.set(self._web_running_text())
 
     def _on_web_settings(self, changed):
         """Применить настройки, изменённые из веб-панели, без перезапуска станции."""
@@ -2139,6 +2145,8 @@ class App:
         if changed & WEB_KEYS:
             self._load_web_form()
             self._start_web()
+        elif "web_external" in changed:
+            self._web_external_changed()
 
     def _web_call(self, func, *args, ok=None):
         """Выполнить действие сервиса панели от имени станции и показать результат."""
@@ -2173,6 +2181,9 @@ class App:
         ttk.Label(row, text="  Порт:", style="Panel.TLabel").pack(side="left")
         self._web_port_var = tk.StringVar()
         ttk.Entry(row, textvariable=self._web_port_var, width=6).pack(side="left", padx=4)
+        ttk.Label(row, text="  Внешний адрес (белый IP или имя):", style="Panel.TLabel").pack(side="left")
+        self._web_external_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self._web_external_var, width=22).pack(side="left", padx=4)
         ttk.Button(row, text="Применить", command=self._save_web_settings).pack(side="left", padx=4)
         cert_row = ttk.Frame(top, style="Panel.TFrame")
         cert_row.pack(anchor="w", pady=(6, 0))
@@ -2206,6 +2217,7 @@ class App:
         cfg = web_settings.current()
         self._web_enabled_var.set(cfg["web_enabled"])
         self._web_port_var.set(str(cfg["web_port"]))
+        self._web_external_var.set(cfg["web_external"])
         self._web_cert_var.set(f"Сертификат: {cfg['web_cert']}" if cfg["web_cert"]
                                else "Сертификат: самоподписанный (браузер один раз предупредит)")
 
@@ -2216,6 +2228,8 @@ class App:
             if changed is not True and changed & WEB_KEYS:
                 self._web_status.set("Веб-панель: перезапуск...")
                 self._start_web()
+            elif changed is not True and "web_external" in changed:
+                self._web_external_changed()
 
     def _save_web_settings(self):
         try:
@@ -2223,7 +2237,9 @@ class App:
         except ValueError:
             messagebox.showwarning("Веб-панель", "Порт — число от 1 до 65535")
             return
-        self._apply_web_changes({"web_enabled": bool(self._web_enabled_var.get()), "web_port": port})
+        external = re.sub(r"^https?://", "", self._web_external_var.get().strip()).rstrip("/")
+        self._apply_web_changes({"web_enabled": bool(self._web_enabled_var.get()), "web_port": port,
+                                 "web_external": external})
 
     def _choose_web_cert(self):
         cert = filedialog.askopenfilename(title="Файл сертификата (PEM)", parent=self.root)

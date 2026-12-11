@@ -14,13 +14,15 @@ export function mount(view) {
       web_port: el("input", { type: "number", min: 1, max: 65535, value: s.web_port }),
       web_cert: el("input", { value: s.web_cert, placeholder: "Самоподписанный сертификат станции" }),
       web_key: el("input", { value: s.web_key, placeholder: "Ключ самоподписанного сертификата" }),
+      web_external: el("input", { value: s.web_external, placeholder: "Например, 203.0.113.5 или cam.example.ru" }),
       bay_count: el("input", { type: "number", min: 1, max: 12, value: s.bay_count }),
       lock_timeout_minutes: el("input", { type: "number", min: 0, max: 1440, value: s.lock_timeout_minutes }),
       auto_cleanup_enabled: el("input", { type: "checkbox", checked: s.auto_cleanup_enabled }),
       auto_cleanup_days: el("input", { type: "number", min: 1, max: 3650, value: s.auto_cleanup_days }),
       cyclic_enabled: el("input", { type: "checkbox", checked: s.cyclic_enabled }),
     };
-    const read = (key) => i[key].type === "checkbox" ? i[key].checked : i[key].type === "number" ? Number(i[key].value) : i[key].value.trim();
+    const read = (key) => i[key].type === "checkbox" ? i[key].checked : i[key].type === "number" ? Number(i[key].value)
+      : key === "web_external" ? i[key].value.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "") : i[key].value.trim();
 
     async function save() {
       const changes = {};
@@ -42,7 +44,8 @@ export function mount(view) {
 
     box.replaceChildren(
       el("div", { class: "card" }, el("h2", {}, "Веб-панель"),
-        el("p", {}, "Адреса в сети станции: ", ...(s.addresses.length ? s.addresses.flatMap((a, n) => [n ? ", " : "", el("b", {}, a)]) : ["не определены"])),
+        field("Внешний адрес: белый IP или имя, по которому панель открывают из интернета", i.web_external),
+        el("p", {}, "Адреса панели: ", ...(s.addresses.length ? s.addresses.flatMap((a, n) => [n ? ", " : "", el("b", {}, a)]) : ["не определены"])),
         el("p", { class: "muted" }, "Для входа из интернета на роутере пробросьте на станцию порт панели и порт 80 (перенаправление на HTTPS)."),
         el("div", { class: "row" }, el("label", { class: "check" }, i.web_enabled, "Панель включена"), field("Порт (443 — стандартный HTTPS)", i.web_port)),
         el("div", { class: "row" }, field("Свой сертификат (путь на станции)", i.web_cert), field("Ключ сертификата", i.web_key)),
