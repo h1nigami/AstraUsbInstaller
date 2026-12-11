@@ -33,5 +33,23 @@ class WebGuiHelpersTest(unittest.TestCase):
         self.assertEqual(gui_mod._panel_addresses(["192.168.1.5"], None), [])
 
 
+class WebPackagingTest(unittest.TestCase):
+    """Без web/ на станции `import gui` падает, и апдейтер откатывает релиз."""
+
+    def read(self, *parts):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, *parts), encoding="utf-8") as f:
+            return f.read()
+
+    def test_installer_copies_web_and_private_cert_dir(self):
+        text = self.read("install_native.sh")
+        self.assertIn('cp -r "$SRC_DIR/web" "$APP_DIR/web"', text)
+        self.assertIn('install -d -m 700 "$APP_DIR/data/web"', text)
+
+    def test_release_archive_contains_web(self):
+        text = self.read(".github", "workflows", "release.yml")
+        self.assertRegex(text, r"main\.py gui\.py usb_monitor\.py updater\.py web")
+
+
 if __name__ == "__main__":
     unittest.main()
