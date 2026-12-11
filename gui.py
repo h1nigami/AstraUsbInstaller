@@ -15,8 +15,8 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from datetime import datetime, timedelta
 
-from usb_monitor import monitor_usb, set_safe_removal, safe_removal_active, DB_PATH, _init_db, DEST_BASE, get_dest_base, ensure_dest_marker, describe_dest_path, VIDEO_EXTS, cleanup_old_backup_videos, _format_size, _friendly_device_label, _short_device_label, format_filter_dt, read_version, touch_copying_marker, factory_reset, export_logs, update_log_location, set_offline_hold, _get_linux_partitions, _mount_device, _unmount, _is_dest_path, get_removable_drives
-from usb_monitor import _archive_path_allowed, _copy_archive_file, safe_removal_status, _log_once, dest_available
+from usb_monitor import monitor_usb, DB_PATH, _init_db, DEST_BASE, get_dest_base, ensure_dest_marker, describe_dest_path, VIDEO_EXTS, cleanup_old_backup_videos, _format_size, _friendly_device_label, _short_device_label, format_filter_dt, read_version, touch_copying_marker, factory_reset, export_logs, update_log_location, set_offline_hold, _get_linux_partitions, _mount_device, _unmount, _is_dest_path, get_removable_drives
+from usb_monitor import _archive_path_allowed, _copy_archive_file, _log_once, dest_available
 import updater
 
 from usb_monitor import IMAGE_EXTS, DOC_EXTS
@@ -328,14 +328,6 @@ class App:
         # системной кнопки закрытия, поэтому это единственный видимый способ выйти.
         ttk.Button(hdr, text="⏻ Выход", style="Danger.TButton",
                    command=self._on_close).pack(side="right", padx=16, pady=20)
-
-        # Безопасное извлечение: остановить копирование перед тем, как вынимать
-        # регистраторы. Выдёргивание под нагрузкой заставляет хаб сбрасывать
-        # соседние порты, и тогда рушатся выгрузки со всех карт сразу.
-        self.eject_text = tk.StringVar(value="▶ Возобновить копирование" if safe_removal_active() else "⏏ Остановить для извлечения")
-        self.eject_btn = ttk.Button(hdr, textvariable=self.eject_text,
-                                    command=self._toggle_safe_removal)
-        self.eject_btn.pack(side="right", padx=(0, 8), pady=20)
 
         tk.Frame(self.root, bg=C["brand"], height=2).pack(fill="x")
 
@@ -1349,23 +1341,6 @@ class App:
 
         ttk.Button(dlg, text="Сохранить", command=submit).pack(pady=10)
 
-    def _toggle_safe_removal(self):
-        """Остановить копирование для извлечения карт — или продолжить работу."""
-        if safe_removal_active():
-            set_safe_removal(False)
-            self.eject_text.set("⏏ Остановить для извлечения")
-            self.mon_status.set("Автокопирование включено: новые устройства будут скопированы")
-            return
-        set_safe_removal(True)
-        self.eject_text.set("▶ Возобновить копирование")
-        self.mon_status.set("Останавливаю копирование, дождитесь разрешения...")
-
-    def _update_safe_removal_status(self):
-        """Показать подтверждённый движком результат остановки."""
-        state, message = safe_removal_status()
-        if state != "running":
-            self.mon_status.set(message)
-
     def _on_close(self):
         C = self.C
         dlg = tk.Toplevel(self.root)
@@ -2017,7 +1992,6 @@ class App:
         # единого сообщения в очереди, и маркер не должен за это время устареть.
         if _is_busy(self.workers_data):
             touch_copying_marker()
-        self._update_safe_removal_status()
 
         try:
             self.root.after(POLL_MS, self._poll_queue)

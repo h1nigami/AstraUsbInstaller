@@ -27,13 +27,10 @@ class ReviewGuiTest(unittest.TestCase):
             with open(path) as stream:
                 self.assertEqual(stream.read(), '{broken')
 
-    def test_safe_removal_uses_engine_status_with_empty_tiles(self):
-        app = gui.App.__new__(gui.App)
-        app.workers_data = {}
-        app.mon_status = mock.Mock()
-        with mock.patch.object(gui, 'safe_removal_active', return_value=True), mock.patch.object(gui, 'safe_removal_status', create=True, return_value=('blocked', 'Размонтирование не завершено')):
-            app._update_safe_removal_status()
-        app.mon_status.set.assert_called_once_with('Размонтирование не завершено')
+    def test_no_stop_copying_button(self):
+        # Кнопку «Остановить для извлечения» убрали: копирование оператор не останавливает.
+        self.assertFalse(hasattr(gui.App, '_toggle_safe_removal'))
+        self.assertFalse(hasattr(gui.App, '_update_safe_removal_status'))
 
     def test_search_walks_each_directory_once_and_cancels_stale(self):
         app = gui.App.__new__(gui.App)
