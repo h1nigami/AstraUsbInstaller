@@ -36,18 +36,27 @@
   </form>
 </div>
 
-<div id="panel" class="frame" hidden>
-  <header class="hdr">
-    <img class="logo" src="/logo.png" alt="BestCam">
-    <div class="brand"><b>BestCam</b><span id="subtitle">Веб-панель станции</span></div>
-    <div class="sp"></div>
-    <div class="live" id="live"><i></i><span>на связи</span></div>
-    <div class="who"><span id="whoName"></span><div class="ava" id="whoAva"></div></div>
-    <button class="btn ghost small" id="logout" type="button">Выйти</button>
-  </header>
-  <nav class="tabs" id="tabs"><div class="pill" id="pill"></div></nav>
-  <main class="view" id="view"></main>
-  <nav class="ptabs" id="ptabs"></nav>
+<div id="panel" class="shell" hidden>
+  <aside class="side">
+    <div class="brand">
+      <img class="logo" src="/logo.png" alt="BestCam">
+      <div><b>BestCam</b><span>Веб-панель станции</span></div>
+    </div>
+    <nav class="nav" id="tabs"><div class="thumb" id="pill"></div></nav>
+    <div class="side-foot">
+      <button class="btn ghost block" id="logout" type="button">Выйти</button>
+    </div>
+  </aside>
+  <div class="frame">
+    <header class="top">
+      <img class="logo" src="/logo.png" alt="BestCam">
+      <h1 class="desk" id="desk"></h1>
+      <div class="live" id="live"><i></i><span>на связи</span></div>
+      <button class="who" id="whoAva" type="button" title="Сменить пароль"><span id="whoName"></span><i class="ava" id="whoInitial"></i></button>
+    </header>
+    <main class="view" id="view"></main>
+    <nav class="ptabs" id="ptabs"></nav>
+  </div>
 </div>
 
 <div id="layer"></div>

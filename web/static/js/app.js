@@ -13,14 +13,18 @@ const ICONS = {
   bays: "M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z",
   archive: "M3 5h18v14H3zM10 9l5 3-5 3z",
   log: "M5 6h14M5 12h14M5 18h9",
+  devices: "M7 3h10v18H7zM11 17.5h2",
+  staff: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21c0-4 3-6 7-6s7 2 7 6M16 3.5a4 4 0 0 1 0 7.5M22 21c0-3-1.5-5-4-5.7",
+  settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1",
+  users: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-4 4-6 8-6s8 2 8 6",
   more: "M5 12h.01M12 12h.01M19 12h.01",
 };
 const SECTIONS = [
-  { id: "bays", title: "Гнёзда", perm: "view", mod: bays, icon: "bays" },
-  { id: "archive", title: "Архив", perm: "view", mod: archive, icon: "archive" },
+  { id: "bays", title: "Гнёзда", perm: "view", mod: bays, phone: true },
+  { id: "archive", title: "Архив", perm: "view", mod: archive, phone: true },
   { id: "devices", title: "Устройства", perm: "view", mod: devices },
   { id: "staff", title: "Сотрудники", perm: "staff", mod: staff },
-  { id: "log", title: "Журнал", perm: "journal", mod: log, icon: "log" },
+  { id: "log", title: "Журнал", perm: "journal", mod: log, phone: true },
   { id: "settings", title: "Настройки", perm: "settings", mod: settings },
   { id: "users", title: "Пользователи", perm: "users", mod: users },
 ];
@@ -51,12 +55,16 @@ function allowed() {
   return SECTIONS.filter((s) => ctx.can(s.perm));
 }
 
+// Подложки, которые переезжают к выбранному разделу: сбоку и в нижней полосе.
 function movePill() {
   const tab = document.querySelector(`.tab[data-id="${current}"]`);
-  const pill = $("pill");
-  if (!tab) return;
-  pill.style.left = `${tab.offsetLeft}px`;
-  pill.style.width = `${tab.offsetWidth}px`;
+  if (tab) $("pill").style.transform = `translateY(${tab.offsetTop}px)`;
+  const on = $("ptabs").querySelector("button.on");
+  const thumb = $("ptabs").querySelector(".thumb");
+  if (on && thumb) {
+    thumb.style.width = `${on.offsetWidth}px`;
+    thumb.style.transform = `translateX(${on.offsetLeft}px)`;
+  }
 }
 
 function open(id) {
@@ -68,6 +76,7 @@ function open(id) {
   document.querySelectorAll("[data-id]").forEach((b) => b.classList.toggle("on", b.dataset.id === current));
   const more = $("ptabs").querySelector("[data-more]");
   if (more) more.classList.toggle("on", !document.querySelector(`.ptabs [data-id="${current}"]`));
+  $("desk").textContent = section.title;
   movePill();
   const view = $("view");
   view.replaceChildren();
@@ -80,12 +89,12 @@ function buildNav() {
   tabs.querySelectorAll(".tab").forEach((t) => t.remove());
   const list = allowed();
   for (const s of list) {
-    tabs.append(el("button", { class: "tab", type: "button", "data-id": s.id, onclick: () => open(s.id) }, s.title));
+    tabs.append(el("button", { class: "tab", type: "button", "data-id": s.id, onclick: () => open(s.id) }, icon(s.id), s.title));
   }
-  const phone = list.filter((s) => s.icon);
-  const rest = list.filter((s) => !s.icon);
-  $("ptabs").replaceChildren(
-    ...phone.map((s) => el("button", { type: "button", "data-id": s.id, onclick: () => open(s.id) }, icon(s.icon), s.title)),
+  const phone = list.filter((s) => s.phone);
+  const rest = list.filter((s) => !s.phone);
+  $("ptabs").replaceChildren(el("span", { class: "thumb" }),
+    ...phone.map((s) => el("button", { type: "button", "data-id": s.id, onclick: () => open(s.id) }, icon(s.id), s.title)),
     el("button", { type: "button", "data-more": "1", onclick: () => moreMenu(rest) }, icon("more"), "Ещё"));
 }
 
@@ -101,7 +110,7 @@ function moreMenu(rest) {
 function enterPanel() {
   const me = ctx.me;
   $("whoName").textContent = me.full_name || me.login;
-  $("whoAva").textContent = (me.full_name || me.login).trim().charAt(0).toUpperCase();
+  $("whoInitial").textContent = (me.full_name || me.login).trim().charAt(0).toUpperCase();
   show("panel");
   buildNav();
   open(location.hash.slice(1));
