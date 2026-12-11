@@ -100,6 +100,13 @@ def resolve(root, key):
         raise FileNotFoundError(key)
     path = root
     for part in parts:
+        # Имя должно совпасть буква в букву: на FAT/exFAT «A.MP4» открыл бы
+        # a.mp4, а ключ отметки «не стирать» уже не совпал бы.
+        try:
+            if part not in os.listdir(path):
+                raise FileNotFoundError(key)
+        except OSError:
+            raise FileNotFoundError(key) from None
         path = os.path.join(path, part)
         if os.path.islink(path):
             raise FileNotFoundError(key)
@@ -152,10 +159,13 @@ def delete(conn, actor, ip, root, keys):
     auth.require(actor, "delete")
     if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
         raise Invalid("Не выбраны файлы")
-    result, removed = {"deleted": 0, "kept": 0, "missing": 0}, []
+    result, removed = {"deleted": 0, "kept": 0, "missing": 0, "failed": 0}, []
     # Та же блокировка, что у циклической записи: проверка отметки и удаление — одно целое.
     with usb_monitor._reclaim_lock:
-        kept = usb_monitor.kept_archive_keys() | set(usb_monitor._cyclic_protected)
+        try:
+            kept = usb_monitor.kept_archive_keys() | set(usb_monitor._cyclic_protected)
+        except OSError as error:
+            raise Invalid(str(error)) from None
         for key in keys:
             if _archive_key(key) in kept:
                 result["kept"] += 1
@@ -165,12 +175,17 @@ def delete(conn, actor, ip, root, keys):
             except FileNotFoundError:
                 result["missing"] += 1
                 continue
+            except OSError as error:
+                print(f"Веб-панель: не удалось стереть {key}: {error}", flush=True)
+                result["failed"] += 1
+                continue
             removed.append(key)
             result["deleted"] += 1
     if removed:
         file_notes.forget(conn, removed)
     audit.add(conn, actor.login, ip, "delete", _summary(removed),
-              f"удалено {result['deleted']}, пропущено с отметкой {result['kept']}, не найдено {result['missing']}")
+              f"удалено {result['deleted']}, пропущено с отметкой {result['kept']}, "
+              f"не найдено {result['missing']}, ошибка {result['failed']}")
     return result
 
 

@@ -1,5 +1,8 @@
 """Настройки станции, доступные из панели. Диск архива меняется только на станции."""
 
+import os
+import socket
+
 import usb_monitor
 from web.repositories import audit
 from web.services import Invalid, auth
@@ -28,6 +31,19 @@ _VALID = {
 }
 
 
+def _check_port_free(port):
+    """Занятый порт не сохраняем: иначе после перезагрузки панель не поднимется."""
+    probe = socket.socket()
+    try:
+        if os.name != "nt":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("", port))
+    except OSError as error:
+        raise Invalid(f"Порт {port} занят или недоступен: {error.strerror or error}") from None
+    finally:
+        probe.close()
+
+
 def current():
     cfg = usb_monitor._load_config()
     return {key: cfg.get(key, default) for key, default in DEFAULTS.items()}
@@ -54,6 +70,8 @@ def write(conn, actor, ip, changes):
             raise Invalid(f"Неверное значение «{key}»")
     old = current()
     changed = {key for key, value in changes.items() if old.get(key) != value}
+    if "web_port" in changed:
+        _check_port_free(changes["web_port"])
     if changed:
         if not usb_monitor.update_config({key: changes[key] for key in changed}):
             raise Invalid("Не удалось сохранить настройки")

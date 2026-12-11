@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 import zipfile
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -114,6 +115,26 @@ class ServerTest(WebDb):
                                   headers={"X-Requested-With": ""})
         self.assertEqual(resp.status, 403)
 
+    def test_negative_content_length_is_rejected(self):
+        # Иначе rfile.read(-1) читает до конца соединения и раздувает память станции.
+        raw = _CTX.wrap_socket(socket.create_connection(("127.0.0.1", self.panel.port), timeout=5))
+        raw.sendall(b"POST /api/logout HTTP/1.1\r\nHost: x\r\nX-Requested-With: fetch\r\n"
+                    b"Content-Type: application/json\r\nContent-Length: -1\r\n\r\n{}")
+        self.assertIn(b" 400 ", raw.recv(100))
+        raw.close()
+
+    def test_connections_are_capped(self):
+        from web import server as server_mod
+        self.assertEqual(server_mod._Redirect.timeout, 10)
+        self.panel.stop()
+        with mock.patch.object(server_mod._TLSServer, "MAX_CONNECTIONS", 1):
+            self.panel.start(0, self.cert, self.key, host="127.0.0.1")
+        held = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
+        self.addCleanup(held.close)
+        extra = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
+        self.addCleanup(extra.close)
+        self.assertEqual(extra.recv(10), b"")  # лишнее соединение сразу закрыто
+
     def test_bays_and_page(self):
         resp, body = self.admin.get("/api/bays")
         self.assertEqual((body["bays"][0]["percent"], body["bays"][0]["person"]), (46, "Петров"))
@@ -198,7 +219,7 @@ class ServerTest(WebDb):
         self.admin.post("/api/notes/keep", {"keys": ["Device1/a.mp4"], "keep": True})
         self.admin.post("/api/notes/comment", {"keys": ["Device1/a.mp4"], "text": "жалоба"})
         resp, body = self.admin.post("/api/delete", {"keys": ["Device1/a.mp4", "Device1/big.mp4"]})
-        self.assertEqual(body, {"deleted": 1, "kept": 1, "missing": 0})
+        self.assertEqual(body, {"deleted": 1, "kept": 1, "missing": 0, "failed": 0})
         _resp, found = self.admin.get("/api/search?text=a.mp4")
         self.assertEqual([(f["key"], f["keep"], f["comment"]) for f in found["files"]],
                          [("Device1/a.mp4", True, "жалоба")])

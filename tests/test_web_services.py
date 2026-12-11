@@ -48,6 +48,26 @@ class ServicesTest(WebDb):
         auth.ensure_admin(self.conn, "other")
         self.assertEqual([u.login for u in users.list_users(self.conn, self.admin)], ["admin"])
 
+    def test_no_admin_from_weak_or_default_exit_password(self):
+        # Панель смотрит в интернет: admin с паролем «exit» получил бы первый встречный.
+        self.conn.execute("DELETE FROM web_users")
+        self.conn.commit()
+        for weak in ("exit", "short"):
+            self.assertFalse(auth.ensure_admin(self.conn, weak))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM web_users").fetchone()[0], 0)
+        self.assertTrue(auth.ensure_admin(self.conn, "exitpass1"))
+
+    def test_busy_port_is_not_saved(self):
+        import socket
+        busy = socket.socket()
+        busy.bind(("", 0))
+        busy.listen()
+        self.addCleanup(busy.close)
+        port = busy.getsockname()[1]
+        with self.assertRaisesRegex(Invalid, "занят"):
+            settings.write(self.conn, self.admin, "ip", {"web_port": port})
+        self.assertNotEqual(settings.current()["web_port"], port)
+
     def test_lockout_escalates(self):
         for _ in range(5):
             with self.assertRaises(Invalid):

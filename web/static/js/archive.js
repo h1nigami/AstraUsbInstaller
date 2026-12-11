@@ -137,7 +137,7 @@ export function mount(view, ctx) {
     if (!ok) return;
     const res = await guard(api.post("/api/delete", { keys: keys() }));
     if (!res) return;
-    toast(`Стёрто: ${res.deleted}${res.kept ? `, пропущено с отметкой: ${res.kept}` : ""}${res.missing ? `, уже не было: ${res.missing}` : ""}`);
+    toast(`Стёрто: ${res.deleted}${res.kept ? `, пропущено с отметкой: ${res.kept}` : ""}${res.missing ? `, уже не было: ${res.missing}` : ""}${res.failed ? `, не удалось стереть: ${res.failed}` : ""}`);
     search();
   }
 

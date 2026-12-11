@@ -2106,6 +2106,8 @@ class App:
                     self._web.restart(cfg["web_port"], cert, key, host="")
                     addresses = _panel_addresses(web_tls.local_ips(), self._web.port)
                     text = "Веб-панель работает: " + (", ".join(addresses) or f"порт {self._web.port}")
+                    if not self._web_users:
+                        text += ". Пользователей ещё нет: добавьте первого ниже"
                 except Exception as error:  # noqa: BLE001 — станция работает и без панели
                     print(f"Веб-панель не запущена: {error}", flush=True)
                     text = (f"Веб-панель не запущена: {error}"

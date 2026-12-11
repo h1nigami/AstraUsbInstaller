@@ -1912,15 +1912,21 @@ _cyclic_protected = {}
 
 
 def kept_archive_keys(db_path=None):
-    """Ключи файлов с отметкой «не стирать» из веб-панели; без таблицы — пусто."""
+    """Ключи файлов с отметкой «не стирать» из веб-панели; без таблицы — пусто.
+
+    Если базу не прочитать, бросает OSError: стирать вслепую нельзя, а
+    вызывающие уже считают OSError поводом ничего не удалять.
+    """
     try:
         conn = _connect(db_path)
         try:
             return {_archive_key(row[0]) for row in conn.execute("SELECT path FROM file_notes WHERE keep = 1")}
         finally:
             conn.close()
-    except sqlite3.Error:
-        return set()
+    except sqlite3.Error as error:
+        if "no such table" in str(error):
+            return set()
+        raise OSError(f"Отметки «не стирать» недоступны: {error}") from error
 
 
 def _cyclic_enabled():

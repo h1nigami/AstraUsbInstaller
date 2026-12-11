@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -94,9 +95,31 @@ class ArchiveTest(WebDb):
         self.addCleanup(um.release_protected, session)
         result = archive.delete(self.conn, ADMIN, "ip", self.root,
                                 ["Device1/a.mp4", "Device1/c.avi", "Device2/d.mp4", "Device2/zzz.mp4"])
-        self.assertEqual(result, {"deleted": 1, "kept": 2, "missing": 1})
+        self.assertEqual(result, {"deleted": 1, "kept": 2, "missing": 1, "failed": 0})
         self.assertTrue(os.path.exists(os.path.join(self.root, "Device1", "a.mp4")))
         self.assertFalse(os.path.exists(os.path.join(self.root, "Device2", "d.mp4")))
+
+    def test_delete_failure_keeps_audit(self):
+        real_remove = os.remove
+
+        def remove(path):
+            if path.endswith("a.mp4"):
+                raise PermissionError("read-only")
+            real_remove(path)
+
+        with mock.patch.object(archive.os, "remove", remove):
+            result = archive.delete(self.conn, ADMIN, "ip", self.root, ["Device1/a.mp4", "Device2/d.mp4"])
+        self.assertEqual((result["deleted"], result["failed"]), (1, 1))
+        row = self.conn.execute("SELECT target, details FROM audit WHERE action = 'delete'").fetchone()
+        self.assertIn("Device2/d.mp4", row[0])
+        self.assertIn("ошибка 1", row[1])
+
+    def test_resolve_requires_exact_case(self):
+        # На FAT/exFAT «A.MP4» открыл бы a.mp4 в обход ключа отметки «не стирать».
+        with self.assertRaises(FileNotFoundError):
+            archive.resolve(self.root, "Device1/A.MP4")
+        with self.assertRaises(FileNotFoundError):
+            archive.resolve(self.root, "device1/a.mp4")
 
     def test_viewer_cannot_delete_or_mark(self):
         for call in (lambda: archive.delete(self.conn, VIEWER, "ip", self.root, ["Device2/d.mp4"]),

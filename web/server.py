@@ -301,9 +301,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if (self.headers.get("X-Requested-With") != "fetch"
                 or not self.headers.get("Content-Type", "").startswith("application/json")):
             raise Denied("Запрос отклонён")
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
-            raise Invalid("Слишком большой запрос")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            self.close_connection = True  # непрочитанное тело не должно стать следующим запросом
+            raise Invalid("Неверная длина запроса")
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
@@ -441,6 +445,29 @@ class _TLSServer(http.server.ThreadingHTTPServer):
     # На Windows SO_REUSEADDR позволяет занять чужой порт — там не включаем.
     allow_reuse_address = os.name != "nt"
     request_timeout = 60
+    # Потоки живут в процессе, который копирует архив: медленные клиенты из
+    # интернета не должны исчерпать их. Лишние соединения сразу закрываются.
+    MAX_CONNECTIONS = 64
+
+    def server_activate(self):
+        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        super().server_activate()
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def finish_request(self, request, client_address):
         request.settimeout(self.request_timeout)
@@ -454,7 +481,13 @@ class _TLSServer(http.server.ThreadingHTTPServer):
         pass  # обрывы и неудачные рукопожатия из интернета — обычное дело
 
 
+class _RedirectServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+
 class _Redirect(http.server.BaseHTTPRequestHandler):
+    timeout = 10  # брошенные соединения на порту 80 не держат поток вечно
     def do_GET(self):
         host = self.headers.get("Host", "").split(":")[0] or "localhost"
         port = self.server.https_port
@@ -495,13 +528,11 @@ class WebPanel:
         return server
 
     def _bind_redirect(self, host):
-        http.server.ThreadingHTTPServer.allow_reuse_address = os.name != "nt"
         try:
-            redirect = http.server.ThreadingHTTPServer((host, 80), _Redirect)
+            redirect = _RedirectServer((host, 80), _Redirect)
         except OSError as error:
             print(f"Веб-панель: перенаправление с порта 80 не запущено: {error}", flush=True)
             return None
-        redirect.daemon_threads = True
         redirect.https_port = 443
         return self._serve(redirect)
 

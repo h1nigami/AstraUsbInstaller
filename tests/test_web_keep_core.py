@@ -63,6 +63,17 @@ class KeepCoreTest(WebDb):
         self.assertEqual(deleted, 1)
         self.assertTrue(os.path.exists(os.path.join(self.root, "Device1", "sub", "a.mp4")))
 
+    def test_unreadable_notes_stop_reclaim(self):
+        # Отметки не прочитать — ничего не стираем, файл считается не поместившимся.
+        _video(os.path.join(self.root, "Device1", "a.mp4"), 600, 1000)
+        self.keep("Device1/a.mp4")
+        locked = mock.patch.object(um, "_connect", side_effect=um.sqlite3.OperationalError("database is locked"))
+        with locked, mock.patch.object(um.shutil, "disk_usage", return_value=mock.Mock(free=0)):
+            with self.assertRaises(OSError):
+                um.kept_archive_keys()
+            self.assertFalse(um.reclaim_space(self.root, 300))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "Device1", "a.mp4")))
+
     def test_missing_table_means_nothing_kept(self):
         self.conn.execute("DROP TABLE file_notes")
         self.conn.commit()

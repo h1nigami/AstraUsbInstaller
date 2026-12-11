@@ -37,10 +37,22 @@ def validate_password(password):
         raise Invalid(f"Пароль должен быть не короче {MIN_PASSWORD} символов")
 
 
+DEFAULT_EXIT_PASSWORD = "exit"
+
+
 def ensure_admin(conn, password):
-    """Первый вход: admin со всеми правами и паролем выхода станции, смена обязательна."""
-    if users.count(conn) == 0:
-        users.create(conn, "admin", "Администратор", hash_password(password), set(PERMISSIONS), True)
+    """Первый вход: admin со всеми правами и паролем выхода станции, смена обязательна.
+
+    Панель открыта в интернет, поэтому слабый или заводской пароль выхода
+    admin не получает: тогда первого пользователя заводят на станции.
+    Возвращает True, если пользователи панели есть.
+    """
+    if users.count(conn):
+        return True
+    if not isinstance(password, str) or password == DEFAULT_EXIT_PASSWORD or len(password) < MIN_PASSWORD:
+        return False
+    users.create(conn, "admin", "Администратор", hash_password(password), set(PERMISSIONS), True)
+    return True
 
 
 def require(user, permission):
