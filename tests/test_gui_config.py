@@ -193,6 +193,61 @@ class GuiConfigTest(unittest.TestCase):
         self.assertEqual(app.workers_data[9]["state_raw"], "done")
         self.assertEqual(app._overflow_status.get(), "")
 
+    def _poll_at(self, app, now):
+        with mock.patch.object(gui_mod.time, "time", return_value=now):
+            app._poll_queue()
+
+    def test_neighbour_dropped_by_hub_stays_quiet(self):
+        # Хаб сбросил порт соседа: плитка не сереет сразу, а держит прежний вид.
+        app = self._bay_app(8)
+        app.progress_queue.put((7, "7", "copying", 50, 100, "Копирование", "sdd"))
+        self._poll_at(app, 999)
+        port = app.ports[app.port_assignment[7]]
+        app.progress_queue.put(("_removed_", "sdd", "", 0, 0, "", ""))
+        self._poll_at(app, 1000)
+        self.assertEqual(app.workers_data[7]["state"], "Копирование")
+        self.assertEqual(app.workers_data[7]["state_raw"], "detached")
+        self.assertEqual(gui_mod._bay_states(app.ports, app.workers_data)[0].state, "copying")
+        self._poll_at(app, 1010)
+        self.assertEqual(app.workers_data[7]["state"], "Копирование")
+        self._poll_at(app, 1016)
+        self.assertEqual(app.workers_data[7]["state"], "Переподключение")
+        self._poll_at(app, 1022)
+        self.assertNotIn(7, app.workers_data)
+        self.assertIsNone(port["device_id"])
+
+    def test_released_recorder_tile_goes_when_pulled(self):
+        app = self._bay_app(8)
+        app.progress_queue.put((7, "7", "done", 100, 100, "Готово: ID 7. Можно извлекать", "usb:1-1.2"))
+        self._poll_at(app, 999)
+        app.progress_queue.put(("_removed_", "usb:1-1.2", "", 0, 0, "", ""))
+        self._poll_at(app, 1000)
+        self.assertNotIn(7, app.workers_data)
+        self.assertTrue(all(port["device_id"] is None for port in app.ports))
+
+    def test_worker_detached_message_keeps_progress_on_tile(self):
+        app = self._bay_app(8)
+        app.progress_queue.put((7, "7", "copying", 50, 100, "Копирование", "sdd"))
+        app.progress_queue.put((7, "7", "detached", 0, 100, "Устройство переподключается...", "sdd"))
+        self._poll_at(app, 1000)
+        self.assertEqual(app.workers_data[7]["state"], "Копирование")
+        self.assertEqual(app.workers_data[7]["percent"], 50)
+
+    def test_returning_card_does_not_pop_up_in_free_bay(self):
+        app = self._bay_app(8)
+        app.progress_queue.put((7, "7", "copying", 50, 100, "Копирование", "sdd"))
+        self._poll_at(app, 999)
+        bay = app.port_assignment[7]
+        app.progress_queue.put(("_removed_", "sdd", "", 0, 0, "", ""))
+        app.progress_queue.put(("identity:sde", "", "identifying", 0, 0, "Определение ID", "sde"))
+        self._poll_at(app, 1003)
+        self.assertNotIn("identity:sde", app.port_assignment)
+        self.assertEqual(sum(1 for port in app.ports if port["device_id"] is not None), 1)
+        app.progress_queue.put((7, "7", "scanning", 0, 0, "", "sde"))
+        self._poll_at(app, 1005)
+        self.assertEqual(app.port_assignment[7], bay)
+        self.assertEqual(app.workers_data[7]["state"], "Сканирование")
+
     def test_late_worker_error_lands_on_existing_tile(self):
         # Сбой после определения номера приходит без номера, только с именем
         # устройства. Вторая плитка не нужна: краснеть должна та, что зависла.

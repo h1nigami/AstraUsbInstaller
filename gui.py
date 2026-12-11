@@ -44,6 +44,11 @@ MAX_BAY_COUNT = 12
 # карты ещё едут и плитки держатся. Сроки ниже — только границы.
 DETACH_GRACE_PULLED = 5    # опознавать некого, карту просто вынули
 DETACH_GRACE_MAX = 150     # потолок, чтобы плитка не висела вечно
+# Сколько плитка соседа, пропавшего посреди работы, держит прежний вид.
+# Хаб сбрасывает порт на несколько секунд, и серая плитка выглядела бы миганием.
+DETACH_QUIET = 15
+_QUIET_STATES = ("scanning", "copying")
+_SHOWN_KEYS = ("state", "progress", "percent", "files", "size", "message")
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "config.json")
 
 
@@ -94,12 +99,44 @@ def _detached_too_long(workers_data, now, pulled_grace=None, max_grace=None):
     gone = []
     for did, data in workers_data.items():
         since = data.get("detached_at")
-        if not since:
+        if not since or data.get("quiet_raw"):
             continue
         waited = now - since
         if waited > ceiling or (not returning and waited > quick):
             gone.append(did)
     return gone
+
+
+def _go_quiet(row, previous):
+    """Устройство пропало посреди работы: плитке оставить прежний вид. True, если оставили."""
+    raw = previous.get("quiet_raw") or previous.get("state_raw")
+    if raw not in _QUIET_STATES:
+        return False
+    row.update({key: previous[key] for key in _SHOWN_KEYS if key in previous})
+    row["quiet_raw"] = raw
+    return True
+
+
+def _reveal_detached(workers_data, now, quiet=None):
+    """Номера плиток, чьё устройство не вернулось за DETACH_QUIET: они сереют."""
+    quiet = DETACH_QUIET if quiet is None else quiet
+    shown = []
+    for did, data in workers_data.items():
+        if data.get("quiet_raw") and now - data["detached_at"] >= quiet:
+            data.pop("quiet_raw")
+            data["state"] = "Переподключение"
+            data["message"] = "Устройство переподключается..."
+            data["detached_at"] = now  # дальше обычный отсчёт до погасания
+            shown.append(did)
+    return shown
+
+
+def _tile_rows(workers_data):
+    """Плитки к показу. Пока сосед возвращается, его опознание не занимает свободное гнездо."""
+    if any(data.get("quiet_raw") for data in workers_data.values()):
+        return {did: data for did, data in workers_data.items()
+                if data.get("state_raw") != "identifying"}
+    return workers_data
 
 
 def _get_bay_count(cfg):
@@ -145,7 +182,7 @@ def _bay_states(ports, workers_data):
         if not data:
             continue
         states.append(BayState(no, did if isinstance(did, int) else None, str(data.get("device", "")),
-                               "", data.get("state_raw", ""), int(data.get("percent", 0)),
+                               "", data.get("quiet_raw") or data.get("state_raw", ""), int(data.get("percent", 0)),
                                str(data.get("message", "")), str(data.get("devname", ""))))
     return states
 
@@ -1891,12 +1928,20 @@ class App:
                     # мигание всей стойки и не понимает, что происходит.
                     # Плитка держится за номер регистратора и переживает
                     # переподключение; не вернулась за DETACH_GRACE — гаснет.
+                    if display_id.startswith("usb:"):
+                        # Отпущенный регистратор вынули руками: ждать нечего.
+                        for did in [d for d, row in self.workers_data.items() if row.get("devname") == display_id]:
+                            self.workers_data.pop(did)
+                        self._refresh_workers()
+                        continue
                     marked = []
                     for did, data in self.workers_data.items():
                         if data.get("devname") == display_id and not data.get("detached_at"):
-                            data["state"] = "Переподключение"
+                            previous = dict(data)
                             data["state_raw"] = "detached"
-                            data["message"] = "Устройство переподключается..."
+                            if not _go_quiet(data, previous):
+                                data["state"] = "Переподключение"
+                                data["message"] = "Устройство переподключается..."
                             data["detached_at"] = time.time()
                             data["detached_glitch"] = bool(getattr(self, "_bus_glitch", False))
                             marked.append(did)
@@ -1969,6 +2014,7 @@ class App:
                     # отключение устройства так и не придёт, плитка всё равно
                     # погаснет сама и не повиснет серой навсегда.
                     row = self.workers_data[device_id]
+                    _go_quiet(row, previous)
                     row["detached_at"] = previous.get("detached_at") or time.time()
                     row["detached_glitch"] = previous.get(
                         "detached_glitch", bool(getattr(self, "_bus_glitch", False)))
@@ -1979,6 +2025,8 @@ class App:
         # Устройства, которые так и не вернулись за отведённое время, гаснут.
         # Вернувшиеся сюда не попадают: их сообщения перезаписывают строку
         # целиком, вместе с отметкой об отключении.
+        if _reveal_detached(self.workers_data, time.time()):
+            self._refresh_workers()
         gone = [] if getattr(self, "_bus_glitch", False) else _detached_too_long(
             self.workers_data, time.time())
         for did in gone:
@@ -1999,7 +2047,8 @@ class App:
             pass
 
     def _refresh_workers(self):
-        tracked = set(self.workers_data)
+        rows = _tile_rows(self.workers_data)
+        tracked = set(rows)
         for port in self.ports:
             did = port["device_id"]
             if did is not None and did not in tracked:
@@ -2008,7 +2057,7 @@ class App:
                 port["preview"].configure(text="Простой", bg=self.C["accent"])
                 port["status"].configure(text="Нет передачи данных")
 
-        for dev_id, data in self.workers_data.items():
+        for dev_id, data in rows.items():
             state = data["state"]
             if dev_id in self.port_assignment:
                 pi = self.port_assignment[dev_id]
