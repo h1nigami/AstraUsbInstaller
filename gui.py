@@ -747,17 +747,26 @@ class App:
         self._disk_bar.bind("<Configure>", lambda _e: self._draw_disk_bar())
         self._show_disk_space()
         self._overflow_status = tk.StringVar(self.root)
-        ttk.Label(self._workers_tab, textvariable=self._overflow_status,
-                  foreground=self.C["accent_warn"], wraplength=960).pack(fill="x", padx=20)
+        overflow = ttk.Label(self._workers_tab, textvariable=self._overflow_status,
+                             foreground=self.C["accent_warn"], wraplength=960)
 
         grid = ttk.Frame(self._workers_tab)
-        grid.pack(fill="both", expand=True, padx=10, pady=10)
+        grid.pack(fill="both", expand=True, padx=14, pady=(8, 10))
+
+        # Предупреждение занимает строку только когда есть что сказать:
+        # пустая строка отнимала высоту у плиток.
+        def show_overflow(*_):
+            if self._overflow_status.get():
+                overflow.pack(fill="x", padx=20, before=grid)
+            else:
+                overflow.pack_forget()
+        self._overflow_status.trace_add("write", show_overflow)
 
         cols = min(self._bay_count, 4)
         for i in range(self._bay_count):
             r, c = divmod(i, cols)
             cell = tk.Frame(grid, bg=self.C["border"], bd=0)
-            cell.grid(row=r, column=c, padx=10, pady=10, sticky="nsew")
+            cell.grid(row=r, column=c, padx=6, pady=6, sticky="nsew")
             grid.columnconfigure(c, weight=1, uniform="port")
             grid.rowconfigure(r, weight=1, uniform="port")
 
