@@ -24,3 +24,8 @@ class User:
     active: bool
     must_change: bool
     password_hash: str = ""
+
+    def public(self):
+        """Поля карточки для отображения и проверки перед сохранением."""
+        return {"id": self.id, "login": self.login, "full_name": self.full_name,
+                "permissions": sorted(self.permissions), "active": self.active, "must_change": self.must_change}

@@ -158,11 +158,11 @@ def _summary(keys):
 
 
 @contextmanager
-def _mutation(root, *, exclusive=False):
+def _mutation(root, expected_archive, *, exclusive=False):
     """Копирование и обслуживание берут блокировки в этом же порядке."""
     try:
         with usb_monitor.operation_guard(exclusive=exclusive), usb_monitor._reclaim_lock:
-            with usb_monitor._maintenance_archive(root) as directory:
+            with usb_monitor._maintenance_archive(root, expected_archive) as directory:
                 if not os.path.samefile(directory, usb_monitor.get_dest_base()):
                     raise Invalid("Папка архива изменилась. Повторите поиск")
                 yield directory
@@ -172,32 +172,32 @@ def _mutation(root, *, exclusive=False):
         raise Invalid(f"Архив недоступен: {error}") from None
 
 
-def set_comment(conn, actor, ip, root, keys, text):
+def set_comment(conn, actor, ip, root, keys, text, *, expected_archive=None):
     auth.require(actor, "comment")
     text = str(text or "").strip()
     if len(text) > MAX_COMMENT:
         raise Invalid(f"Комментарий длиннее {MAX_COMMENT} символов")
-    with _mutation(root) as directory:
+    with _mutation(root, expected_archive) as directory:
         keys = _checked(directory, keys)
         file_notes.set_comment(conn, keys, text, actor.login)
     audit.add(conn, actor.login, ip, "comment", _summary(keys), text)
 
 
-def set_keep(conn, actor, ip, root, keys, keep):
+def set_keep(conn, actor, ip, root, keys, keep, *, expected_archive=None):
     auth.require(actor, "keep")
-    with _mutation(root) as directory:
+    with _mutation(root, expected_archive) as directory:
         keys = _checked(directory, keys)
         file_notes.set_keep(conn, keys, bool(keep), actor.login)
     audit.add(conn, actor.login, ip, "keep" if keep else "unkeep", _summary(keys))
 
 
-def delete(conn, actor, ip, root, keys):
+def delete(conn, actor, ip, root, keys, *, expected_archive=None):
     """Во время копирования удаление запрещено. Отмеченные файлы пропускаем."""
     auth.require(actor, "delete")
     if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
         raise Invalid("Не выбраны файлы")
     result, removed = {"deleted": 0, "kept": 0, "missing": 0, "failed": 0}, []
-    with _mutation(root, exclusive=True) as directory:
+    with _mutation(root, expected_archive, exclusive=True) as directory:
         kept = usb_monitor.kept_archive_keys() | set(usb_monitor._cyclic_protected)
         for key in keys:
             if _archive_key(key) in kept:

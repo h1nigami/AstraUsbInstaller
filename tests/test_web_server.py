@@ -113,6 +113,28 @@ class ServerTest(WebDb):
         for part in ("Secure", "HttpOnly", "SameSite=Strict"):
             self.assertIn(part, cookie)
 
+    def test_old_browser_form_cannot_restore_user_access(self):
+        self.user(["view", "delete"])
+        second = Client(self.panel.port)
+        self.assertEqual(second.post("/api/login", {"login": "admin", "password": "adminpass1"})[0].status, 200)
+
+        def card(client):
+            return next(u for u in client.get("/api/users")[1]["users"] if u["login"] == "ivan")
+
+        original = card(self.admin)
+        self.assertNotIn("password_hash", original)
+        current = card(second)
+        reduced = dict(current, active=False, permissions=["view"])
+        self.assertEqual(second.post("/api/users", dict(reduced, expected=current))[0].status, 200)
+        for changes in ({"expected": original}, {}):
+            with self.subTest(changes=changes):
+                stale = dict(original, full_name="Новое имя", **changes)
+                self.assertEqual(self.admin.post("/api/users", stale)[0].status, 400)
+                self.assertEqual(card(self.admin), reduced)
+        updated = dict(reduced, full_name="Новое имя")
+        self.assertEqual(self.admin.post("/api/users", dict(updated, expected=reduced))[0].status, 200)
+        self.assertEqual(card(self.admin), updated)
+
     def test_api_without_session_is_401(self):
         resp, _ = Client(self.panel.port).get("/api/bays")
         self.assertEqual(resp.status, 401)
@@ -263,6 +285,49 @@ class ServerTest(WebDb):
         self.assertIsNotNone(self.admin.get("/api/bays")[1]["disk"])
         os.unlink(os.path.join(self.root, um.DEST_MARKER_FILE))
         self.assertIsNone(self.admin.get("/api/bays")[1]["disk"])
+        self.assertIsNone(self.admin.get("/api/devices")[1]["archive_id"])
+        self.assertEqual(self.admin.get("/api/search")[0].status, 400)
+
+    def test_old_browser_selection_cannot_touch_new_archive(self):
+        first = self.root
+        old = self.admin.get("/api/search")[1].get("archive_id")
+        devices = self.admin.get("/api/devices")[1]
+        key = "Device1/a.mp4"
+        second = tempfile.TemporaryDirectory()
+        self.addCleanup(second.cleanup)
+        self.root = second.name
+        um.update_config({"backup_dest": self.root})
+        self.assertTrue(um.ensure_dest_marker(self.root))
+        os.mkdir(os.path.join(self.root, "Device1"))
+        with open(os.path.join(self.root, key), "wb") as target:
+            target.write(b"second")
+        for path, body in (("/api/notes/comment", {"text": "Запись из первого архива"}),
+                           ("/api/notes/keep", {"keep": True}),
+                           ("/api/notes/keep", {"keep": False}),
+                           ("/api/delete", {}), ("/api/devices/clean", {"id": "1"})):
+            with self.subTest(path=path, body=body):
+                token = devices.get("archive_id") if "id" in body else old
+                resp, _ = self.admin.post(path, dict(body, keys=[key], archive_id=token))
+                self.assertEqual(resp.status, 400)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM file_notes").fetchone()[0], 0)
+        for folder in (first, self.root):
+            self.assertTrue(os.path.isfile(os.path.join(folder, key)))
+        self.assertEqual(self.admin.get(f"/api/file?key={key}&archive_id={old}", raw=True)[0].status, 400)
+        self.assertEqual(self.admin.post("/api/zip", {"keys": [key], "archive_id": old}, raw=True)[0].status, 400)
+        new = self.admin.get("/api/search")[1]["archive_id"]
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.admin.get(f"/api/file?key={key}&archive_id={new}", raw=True)[1], b"second")
+        self.assertEqual(self.admin.post("/api/delete", {"keys": [key], "archive_id": new})[1]["deleted"], 1)
+
+    def test_missing_archive_id_never_authorizes_changes(self):
+        key = "Device1/a.mp4"
+        for params in ({}, {"archive_id": None}, {"archive_id": ""}):
+            for path in ("/api/notes/keep", "/api/notes/comment", "/api/devices/clean", "/api/delete"):
+                with self.subTest(params=params, path=path):
+                    resp, _ = self.admin.post(path, dict(params, keys=[key], id="1"))
+                    self.assertEqual(resp.status, 400)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, key)))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM file_notes").fetchone()[0], 0)
 
     def test_bays_and_page(self):
         resp, body = self.admin.get("/api/bays")
@@ -327,7 +392,8 @@ class ServerTest(WebDb):
         self.assertEqual([r["device_id"] for r in rows], ["9007199254740993"])
         uid = rows[0]["device_id"]
         self.assertEqual(self.admin.post("/api/devices/rename", {"id": uid, "name": "Второй"})[0].status, 200)
-        self.assertEqual(self.admin.post("/api/devices/clean", {"id": uid})[1]["deleted"], 1)
+        archive_id = self.admin.get("/api/devices")[1]["archive_id"]
+        self.assertEqual(self.admin.post("/api/devices/clean", {"id": uid, "archive_id": archive_id})[1]["deleted"], 1)
         self.assertTrue(os.path.isfile(os.path.join(self.root, f"Device{first}", "clip.mp4")))
         self.assertFalse(os.path.exists(os.path.join(self.root, f"Device{second}", "clip.mp4")))
 
@@ -406,9 +472,10 @@ class ServerTest(WebDb):
         self.assertEqual(resp.getheader("Cache-Control"), "no-store")
 
     def test_keep_comment_and_delete_flow(self):
-        self.admin.post("/api/notes/keep", {"keys": ["Device1/a.mp4"], "keep": True})
-        self.admin.post("/api/notes/comment", {"keys": ["Device1/a.mp4"], "text": "жалоба"})
-        resp, body = self.admin.post("/api/delete", {"keys": ["Device1/a.mp4", "Device1/big.mp4"]})
+        selection = {"archive_id": self.admin.get("/api/search")[1]["archive_id"], "keys": ["Device1/a.mp4"]}
+        self.admin.post("/api/notes/keep", dict(selection, keep=True))
+        self.admin.post("/api/notes/comment", dict(selection, text="жалоба"))
+        resp, body = self.admin.post("/api/delete", dict(selection, keys=["Device1/a.mp4", "Device1/big.mp4"]))
         self.assertEqual(body, {"deleted": 1, "kept": 1, "missing": 0, "failed": 0})
         _resp, found = self.admin.get("/api/search?text=a.mp4")
         self.assertEqual([(f["key"], f["keep"], f["comment"]) for f in found["files"]],

@@ -3,6 +3,7 @@ import shutil
 import time
 import subprocess
 import errno
+import hashlib
 import json
 import platform
 import re
@@ -609,14 +610,23 @@ def operation_guard(exclusive=False):
                 _operation_readers -= 1
 
 
+def archive_token(directory, cfg=None):
+    """Сопоставить выбор в панели с открытым каталогом, не передавая клиенту путь и UUID."""
+    info = os.stat(directory)
+    identity = f"{info.st_dev}:{info.st_ino}:{archive_note_id(cfg)}"
+    return hashlib.sha256(os.fsencode(identity)).hexdigest()
+
+
 @contextmanager
-def _maintenance_archive(path):
+def _maintenance_archive(path, expected_archive=None):
     with _archive_directory(path) as directory:
         cfg = _load_config()
         marker = os.path.join(directory, DEST_MARKER_FILE)
         if (cfg.get("_config_unreadable") or not _dest_identity_matches(directory, cfg)
                 or not stat.S_ISREG(os.stat(marker, follow_symlinks=False).st_mode)):
             raise OSError("Не удалось подтвердить диск архива")
+        if expected_archive is not None and archive_token(directory, cfg) != expected_archive:
+            raise OSError("Архив изменился. Обновите страницу и повторите выбор")
         yield directory
 
 
@@ -1107,7 +1117,7 @@ def _delete_source_videos(src_root, allowed=None):
     return deleted
 
 
-def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None):
+def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None, *, expected_archive=None):
     """Очистить видео в DeviceN, удерживая проверенный диск и exclusive-блокировку."""
     if device_id is not None:
         device_id = _positive_id(str(device_id))
@@ -1119,7 +1129,8 @@ def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None
               if older_than_days is not None else float("inf"))
     deleted = freed = 0
     with operation_guard(exclusive=True):
-        with _maintenance_archive(dest_base or get_dest_base()) as directory, _removed_notes() as removed:
+        dest = dest_base or get_dest_base()
+        with _maintenance_archive(dest, expected_archive) as directory, _removed_notes() as removed:
             archive_device = os.stat(directory).st_dev
             kept = kept_archive_keys()
             for path in _device_archive_paths(directory, device_id):

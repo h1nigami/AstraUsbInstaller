@@ -122,7 +122,7 @@ class ServicesTest(WebDb):
         user = next(u for u in users.list_users(self.conn, self.admin) if u.id == uid)
         users.update_user(self.conn, self.admin, "ip", uid, "Иван", {"view"}, True)
         with self.assertRaises(Invalid):
-            users.update_user(self.conn, self.admin, "local", uid, "Иванов", user.permissions, True, user)
+            users.update_user(self.conn, self.admin, "local", uid, "Иванов", user.permissions, True, user.public())
         refreshed = next(u for u in users.list_users(self.conn, self.admin) if u.id == uid)
         self.assertEqual(refreshed.permissions, {"view"})
 

@@ -34,5 +34,5 @@ export const get = (path, params) => {
 export const post = (path, body = {}) => call("POST", path, body);
 // ponytail: zip целиком собирается в памяти браузера; для архивов в десятки ГБ нужен GET с токеном.
 export const postBlob = (path, body) => call("POST", path, body, true);
-export const fileUrl = (key, download) =>
-  `/api/file?${new URLSearchParams({ key, ...(download ? { download: "1" } : {}) })}`;
+export const fileUrl = (key, archive_id, download) =>
+  `/api/file?${new URLSearchParams({ key, archive_id, ...(download ? { download: "1" } : {}) })}`;

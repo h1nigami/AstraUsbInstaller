@@ -39,13 +39,14 @@ def assign(conn, actor, ip, device_id, employee_id):
               employee.full_name if employee else "без сотрудника")
 
 
-def clean_videos(conn, actor, ip, device_id):
+def clean_videos(conn, actor, ip, device_id, *, expected_archive=None):
     """Стереть все видео регистратора, кроме отмеченных «не стирать»."""
     auth.require(actor, "devices")
     auth.require(actor, "delete")
     _device(conn, device_id)
     try:
-        deleted, freed = usb_monitor.cleanup_old_backup_videos(older_than_days=None, device_id=device_id)
+        deleted, freed = usb_monitor.cleanup_old_backup_videos(older_than_days=None, device_id=device_id,
+                                                              expected_archive=expected_archive)
     except usb_monitor.StationBusy:
         raise Invalid("Станция сейчас копирует, повторите позже") from None
     except OSError as error:

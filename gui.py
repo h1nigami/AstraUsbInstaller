@@ -2471,7 +2471,7 @@ class App:
                                       pass_var.get(), chosen)
             else:
                 done = self._web_call(web_users.update_user, "local", user.id, name_var.get().strip(), chosen,
-                                      bool(active_var.get()), user)
+                                      bool(active_var.get()), user.public())
             if done:
                 dlg.destroy()
                 self._refresh_web_users()

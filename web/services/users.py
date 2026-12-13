@@ -43,7 +43,7 @@ def update_user(conn, actor, ip, user_id, full_name, permissions, active, expect
         target = repo.get(conn, user_id)
         if target is None:
             raise Invalid("Пользователь не найден")
-        if expected is not None and target != expected:
+        if expected is not None and target.public() != expected:
             raise Invalid("Данные пользователя изменились. Откройте карточку заново")
         if target.id == actor.id and ("users" not in permissions or not active):
             raise Invalid("Нельзя отключить себя или снять с себя право «Пользователи»")

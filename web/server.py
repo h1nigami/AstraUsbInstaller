@@ -15,7 +15,7 @@ import ssl
 import threading
 import traceback
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 
 import usb_monitor
@@ -42,9 +42,21 @@ class _Unauthorized(Exception):
     pass
 
 
-def _user_json(user):
-    return {"id": user.id, "login": user.login, "full_name": user.full_name,
-            "permissions": sorted(user.permissions), "active": user.active, "must_change": user.must_change}
+@contextmanager
+def _open_archive(panel, expected=None):
+    # Удерживаем открытый каталог на время поиска или передачи файла.
+    with ExitStack() as stack:
+        try:
+            directory = stack.enter_context(usb_monitor._maintenance_archive(panel.get_root(), expected))
+        except OSError:
+            raise Invalid("Архив недоступен или изменился. Обновите страницу и повторите выбор") from None
+        yield directory
+
+
+def _selected_archive(body):
+    # None разрешает локальную операцию без выбора в браузере. Старый клиент
+    # без идентификатора всегда получит отказ после проверки прав.
+    return body.get("archive_id") or ""
 
 
 def _int(value, name):
@@ -68,7 +80,7 @@ def _device_id(value):
 # --- обработчики API: (panel, handler, conn, user, данные) -> объект JSON ---------
 
 def _me(p, h, conn, user, q):
-    return {"user": _user_json(user), "permissions": PERMISSIONS}
+    return {"user": user.public(), "permissions": PERMISSIONS}
 
 
 def _bays(p, h, conn, user, q):
@@ -96,22 +108,31 @@ def _query(q):
 
 
 def _search(p, h, conn, user, q):
-    files = archive.search_files(conn, user, p.get_root(), _query(q),
-                                 cancelled=h.server.stopping.is_set)
+    auth.require(user, "view")
+    with _open_archive(p) as directory:
+        archive_id = usb_monitor.archive_token(directory)
+        files = archive.search_files(conn, user, directory, _query(q), cancelled=h.server.stopping.is_set)
     for f in files:
         del f["path"]
         f["device_id"] = str(f["device_id"])
-    return {"files": files, "limit": 500}
+    return {"files": files, "limit": 500, "archive_id": archive_id}
 
 
 def _days(p, h, conn, user, q):
-    return {"days": archive.day_counts(conn, user, p.get_root(), _query(q),
-                                        cancelled=h.server.stopping.is_set)}
+    auth.require(user, "view")
+    with _open_archive(p) as directory:
+        return {"days": archive.day_counts(conn, user, directory, _query(q), cancelled=h.server.stopping.is_set)}
 
 
 def _devices(p, h, conn, user, q):
-    return {"devices": [{**asdict(d), "id": str(d.id)} for d in devices.list_devices(conn, user)],
-            "staff": devices.assignment_options(conn, user)}
+    rows = devices.list_devices(conn, user)
+    try:
+        with _open_archive(p) as directory:
+            archive_id = usb_monitor.archive_token(directory)
+    except Invalid:
+        archive_id = None
+    return {"devices": [{**asdict(d), "id": str(d.id)} for d in rows],
+            "staff": devices.assignment_options(conn, user), "archive_id": archive_id}
 
 
 def _archive_filters(p, h, conn, user, q):
@@ -138,13 +159,13 @@ def _settings(p, h, conn, user, q):
 
 
 def _users(p, h, conn, user, q):
-    return {"users": [_user_json(u) for u in users.list_users(conn, user)]}
+    return {"users": [u.public() for u in users.list_users(conn, user)]}
 
 
 def _login(p, h, conn, user, b):
     token, logged = p.sessions.login(conn, str(b.get("login", "")), str(b.get("password", "")), h.ip)
     h.new_cookie = token
-    return {"user": _user_json(logged)}
+    return {"user": logged.public()}
 
 
 def _logout(p, h, conn, user, b):
@@ -160,17 +181,19 @@ def _password(p, h, conn, user, b):
 
 
 def _comment(p, h, conn, user, b):
-    archive.set_comment(conn, user, h.ip, p.get_root(), b.get("keys"), b.get("text"))
+    archive.set_comment(conn, user, h.ip, p.get_root(), b.get("keys"), b.get("text"),
+                        expected_archive=_selected_archive(b))
     return {}
 
 
 def _keep(p, h, conn, user, b):
-    archive.set_keep(conn, user, h.ip, p.get_root(), b.get("keys"), bool(b.get("keep")))
+    archive.set_keep(conn, user, h.ip, p.get_root(), b.get("keys"), bool(b.get("keep")),
+                     expected_archive=_selected_archive(b))
     return {}
 
 
 def _delete(p, h, conn, user, b):
-    return archive.delete(conn, user, h.ip, p.get_root(), b.get("keys"))
+    return archive.delete(conn, user, h.ip, p.get_root(), b.get("keys"), expected_archive=_selected_archive(b))
 
 
 def _rename(p, h, conn, user, b):
@@ -186,7 +209,8 @@ def _assign(p, h, conn, user, b):
 
 
 def _clean(p, h, conn, user, b):
-    deleted, freed = devices.clean_videos(conn, user, h.ip, _device_id(b.get("id")))
+    deleted, freed = devices.clean_videos(conn, user, h.ip, _device_id(b.get("id")),
+                                         expected_archive=_selected_archive(b))
     return {"deleted": deleted, "freed": freed}
 
 
@@ -229,7 +253,7 @@ def _user_save(p, h, conn, user, b):
         return {"id": users.create_user(conn, user, h.ip, b.get("login"), b.get("full_name"),
                                         b.get("password"), perms)}
     users.update_user(conn, user, h.ip, _int(b.get("id"), "id"), b.get("full_name"), perms,
-                      bool(b.get("active", True)))
+                      bool(b.get("active", True)), expected=b.get("expected") or {})
     return {}
 
 
@@ -404,15 +428,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             user = self._session()
             if user is None:
                 raise _Unauthorized()
-            path = archive.resolve(self.panel.get_root(), key)
-            playable = os.path.splitext(path)[1].lower() in archive.PLAYABLE
+            playable = os.path.splitext(key)[1].lower() in archive.PLAYABLE
             auth.require(user, "download" if download or not playable else "view")
+            with _open_archive(self.panel, query.get("archive_id")) as directory:
+                path = archive.resolve(directory, key)
+                return self._send_file(user, path, key, download or not playable)
         except _Unauthorized:
             return self._json(401, {"error": "Войдите заново"})
         except Denied as error:
             return self._json(403, {"error": str(error)})
+        except Invalid as error:
+            return self._json(400, {"error": str(error)})
         except (FileNotFoundError, TypeError):
             return self._json(404, {"error": "Файл не найден"})
+
+    def _send_file(self, user, path, key, download):
         size = os.path.getsize(path)
         start, end, status = 0, size - 1, 200
         match = RANGE_RE.match(self.headers.get("Range", ""))
@@ -435,7 +465,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         extra = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
         if status == 206:
             extra["Content-Range"] = f"bytes {start}-{end}/{size}"
-        if download or not playable:
+        if download:
             name = urllib.parse.quote(os.path.basename(path))
             extra["Content-Disposition"] = f"attachment; filename*=UTF-8''{name}"
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
@@ -458,11 +488,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise _Unauthorized()
             auth.require(user, "download")
             keys = data.get("keys")
-            root = self.panel.get_root()
             if not isinstance(keys, list) or not keys:
                 raise Invalid("Не выбраны файлы")
-            for key in keys:
-                archive.resolve(root, key)
+            with _open_archive(self.panel, data.get("archive_id")) as root:
+                for key in keys:
+                    archive.resolve(root, key)
+                return self._send_zip(user, root, keys)
         except _Unauthorized:
             return self._json(401, {"error": "Войдите заново"})
         except Denied as error:
@@ -471,6 +502,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(400, {"error": str(error)})
         except (FileNotFoundError, TypeError):
             return self._json(404, {"error": "Файл не найден"})
+
+    def _send_zip(self, user, root, keys):
         conn = db.connect()
         try:
             audit.record(conn, user.login, self.ip, "zip", ", ".join(keys[:20]), f"файлов: {len(keys)}")

@@ -44,9 +44,9 @@ export function mount(view, ctx) {
           save.disabled = name.disabled = who.disabled = false;
         }
       } }, "Сохранить");
-      const clean = ctx.can("delete") && el("button", { class: "btn small danger", type: "button", onclick: async () => {
+      const clean = ctx.can("delete") && !!data.archive_id && el("button", { class: "btn small danger", type: "button", onclick: async () => {
         if (!await confirmDialog("Стереть видео регистратора?", `Все видео регистратора № ${d.id} в архиве будут стёрты, кроме отмеченных «не стирать». Восстановить их будет нельзя.`, "Стереть", true)) return;
-        const res = await guard(api.post("/api/devices/clean", { id: d.id }));
+        const res = await guard(api.post("/api/devices/clean", { id: d.id, archive_id: data.archive_id }));
         if (res) toast(`Стёрто видео: ${res.deleted}, освобождено ${fmtSize(res.freed)}`);
       } }, "Стереть видео");
       return el("tr", {}, el("td", {}, el("b", {}, `№ ${d.id}`)), el("td", {}, name), el("td", {}, who),
