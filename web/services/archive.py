@@ -86,10 +86,10 @@ def _matches(conn, root, q, cancelled):
                        "device": label, "person": person, "playable": ext in PLAYABLE}
 
 
-def day_counts(conn, actor, root, q):
+def day_counts(conn, actor, root, q, cancelled=lambda: False):
     """Сколько файлов под фильтрами записано в каждый день: {"ГГГГ-ММ-ДД": N}."""
     auth.require(actor, "view")
-    return dict(Counter(r["mtime"][:10] for r in _matches(conn, root, q, lambda: False)))
+    return dict(Counter(r["mtime"][:10] for r in _matches(conn, root, q, cancelled)))
 
 
 def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):

@@ -116,6 +116,84 @@ class ServerTest(WebDb):
         resp, _ = Client(self.panel.port).get("/api/bays")
         self.assertEqual(resp.status, 401)
 
+    def test_idle_session_cannot_survive_reset_and_password_change(self):
+        previous = self.user(["view"])
+        uid = previous.get("/api/me")[1]["user"]["id"]
+        resp, _ = self.admin.post("/api/users/reset", {"id": uid, "password": "temp-pass"})
+        self.assertEqual(resp.status, 200)
+        current = Client(self.panel.port)
+        self.assertEqual(current.post("/api/login", {"login": "ivan", "password": "temp-pass"})[0].status, 200)
+        self.assertEqual(current.post("/api/password", {"old": "temp-pass", "new": "updated1"})[0].status, 200)
+        self.assertEqual(current.get("/api/bays")[0].status, 200)
+        self.assertEqual(previous.get("/api/bays")[0].status, 401)
+
+    def test_password_change_only_continues_requesting_session(self):
+        second = Client(self.panel.port)
+        second.post("/api/login", {"login": "admin", "password": "adminpass1"})
+        self.assertEqual(second.get("/api/bays")[0].status, 200)
+        self.assertEqual(self.admin.post("/api/password", {"old": "adminpass1", "new": "changed1"})[0].status, 200)
+        self.assertEqual(self.admin.get("/api/bays")[0].status, 200)
+        self.assertEqual(second.get("/api/bays")[0].status, 401)
+
+    def _persistent(self):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.panel.port, context=_CTX, timeout=3)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/bays", headers={"Cookie": self.admin.cookie})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 200)
+        self.assertIsNotNone(conn.sock)
+        return conn
+
+    def test_logout_cookie_applies_to_one_response(self):
+        conn = self._persistent()
+        conn.request("POST", "/api/logout", "{}", {"Cookie": self.admin.cookie,
+                     "X-Requested-With": "fetch", "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertIn("Max-Age=0", resp.getheader("Set-Cookie"))
+        conn.request("GET", "/app.css")
+        resp = conn.getresponse()
+        resp.read()
+        self.assertIsNone(resp.getheader("Set-Cookie"))
+
+    def _assert_closed(self, conn):
+        try:
+            conn.request("GET", "/api/bays", headers={"Cookie": self.admin.cookie})
+            resp = conn.getresponse()
+            resp.read()
+        except TimeoutError:
+            self.fail("Сервер оставил соединение открытым")
+        except (ConnectionError, ssl.SSLError, http.client.RemoteDisconnected):
+            return
+        self.fail(f"Старое соединение приняло запрос, статус {resp.status}")
+
+    def test_stop_closes_keepalive_and_clears_session(self):
+        conn = self._persistent()
+        self.panel.stop()
+        self._assert_closed(conn)
+        self.panel.start(0, self.cert, self.key, host="127.0.0.1")
+        self.admin.port = self.panel.port
+        self.assertEqual(self.admin.get("/api/bays")[0].status, 401)
+
+    def test_port_change_closes_keepalive_but_preserves_login(self):
+        conn = self._persistent()
+        self.panel.restart(0, self.cert, self.key)
+        self._assert_closed(conn)
+        self.admin.port = self.panel.port
+        self.assertEqual(self.admin.get("/api/bays")[0].status, 200)
+
+    def test_unfinished_handshake_cannot_hold_panel_open(self):
+        raw = socket.create_connection(("127.0.0.1", self.panel.port), timeout=2)
+        self.addCleanup(raw.close)
+        # Второй запрос удостоверяет, что сервер уже принял первое соединение.
+        self.assertEqual(self.admin.get("/api/bays")[0].status, 200)
+        self.panel.stop()
+        try:
+            self.assertEqual(raw.recv(1), b"")
+        except ConnectionResetError:
+            pass
+
     def test_post_without_header_is_rejected(self):
         resp, _ = self.admin.post("/api/notes/keep", {"keys": ["Device1/a.mp4"], "keep": True},
                                   headers={"X-Requested-With": ""})

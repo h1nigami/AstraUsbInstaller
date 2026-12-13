@@ -44,10 +44,13 @@ def update(conn, user_id, *, full_name=None, permissions=None, active=None):
     conn.commit()
 
 
-def set_password(conn, user_id, password_hash, must_change):
-    conn.execute("UPDATE web_users SET password_hash = ?, must_change = ? WHERE id = ?",
-                 (password_hash, int(must_change), user_id))
-    conn.commit()
+def set_password(conn, user_id, password_hash, must_change, previous=None):
+    with conn:
+        changed = conn.execute(
+            "UPDATE web_users SET password_hash = ?, must_change = ? WHERE id = ?"
+            " AND (? IS NULL OR (active = 1 AND password_hash = ?))",
+            (password_hash, int(must_change), user_id, previous, previous))
+        return changed.rowcount == 1
 
 
 def count(conn):

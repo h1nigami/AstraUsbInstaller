@@ -630,7 +630,7 @@ def _device_archive_paths(directory, device_id=None):
 
 
 def factory_reset(db_path=None, dest_base=None, config_path=None):
-    """Удалить только папки DeviceN и историю после проверки диска архива."""
+    """Сбросить архив, пользователей и настройки. Сохранить журнал действий."""
     with operation_guard(exclusive=True):
         if is_copying():
             raise OSError("Сброс невозможен: идёт сканирование или копирование")
@@ -655,15 +655,14 @@ def factory_reset(db_path=None, dest_base=None, config_path=None):
                 if "backups" in tables:
                     backups = conn.execute("SELECT COUNT(*) FROM backups").fetchone()[0]
                     conn.execute("DELETE FROM backups")
+                for table in ("web_users", "employees", "file_notes"):
+                    if table in tables:
+                        conn.execute(f"DELETE FROM {table}")
                 conn.commit()
             finally:
                 conn.close()
-        if config_path is not None:
-            with _config_lock:
-                try:
-                    os.remove(config_path)
-                except FileNotFoundError:
-                    pass
+        if config_path is not None and not _save_config({"web_enabled": False}, path=config_path):
+            raise OSError("Не удалось сбросить настройки станции")
         with _device_id_lock:
             _connected_device_ids.clear()
         return {"devices": devices, "backups": backups, "entries": entries}

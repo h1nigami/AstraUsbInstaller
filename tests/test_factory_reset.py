@@ -1,4 +1,4 @@
-"""Заводской сброс: удаление архивов, строк базы и файла настроек."""
+"""Заводской сброс архива, базы и настроек станции."""
 
 import os
 import sqlite3
@@ -25,6 +25,31 @@ def _make_db(path):
 
 
 class FactoryResetTest(unittest.TestCase):
+    def test_reset_removes_panel_accounts_staff_and_notes_but_preserves_audit(self):
+        from tests.test_web_repositories import WebDb
+        from web.repositories import audit, file_notes, staff, users
+        from web.services import settings
+
+        data = WebDb()
+        data.setUp()
+        self.addCleanup(data.doCleanups)
+        conn = data.conn
+        root = os.path.dirname(um.DB_PATH)
+        um.update_config({"web_enabled": False, "web_port": 8443, "exit_password": "oldpass1"})
+        users.create(conn, "test", "", "hash", {"view"}, False)
+        staff.create(conn, "Имя", "1", "Смена")
+        file_notes.set_keep(conn, ["Device1/movie.mp4"], True, "test")
+        audit.add(conn, "test", "local", "keep")
+        with mock.patch.object(um, "_require_archive_device"), mock.patch.object(um, "is_copying", return_value=False):
+            self.assertTrue(um.ensure_dest_marker(root))
+            um.factory_reset(dest_base=root, config_path=um._CONFIG_PATH)
+        for table in ("web_users", "employees", "file_notes"):
+            self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+        self.assertEqual(len(audit.find(conn)), 1)
+        self.assertFalse(settings.current()["web_enabled"])
+        self.assertNotIn("exit_password", um._load_config())
+        self.assertNotIn("web_port", um._load_config())
+
     def test_removes_rows_archives_and_claims(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "devices.db")

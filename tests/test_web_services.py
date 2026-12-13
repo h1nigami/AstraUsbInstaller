@@ -30,8 +30,12 @@ class ServicesTest(WebDb):
         self.sessions = auth.Sessions(clock=self.clock)
         auth.ensure_admin(self.conn, "exitpass1")
         self.admin = self.login("admin", "exitpass1")
-        users.change_own_password(self.conn, self.admin, "1.1.1.1", "exitpass1", "adminpass1")
+        self.change_password(self.admin, "exitpass1", "adminpass1")
         self.admin = self.sessions.user(self.token)
+
+    def change_password(self, user, old, new):
+        changed = users.change_own_password(self.conn, user, "ip", old, new)
+        self.token = self.sessions.renew(self.token, changed)
 
     def login(self, name, password, ip="1.1.1.1"):
         self.token, user = self.sessions.login(self.conn, name, password, ip)
@@ -88,12 +92,39 @@ class ServicesTest(WebDb):
         ivan = self.login("ivan", "startpass")
         with self.assertRaises(Denied):
             auth.require(ivan, "view")
-        users.change_own_password(self.conn, ivan, "ip", "startpass", "newpass12")
+        self.change_password(ivan, "startpass", "newpass12")
         auth.require(self.sessions.user(self.token), "view")
 
     def test_session_expires_after_12h_idle(self):
         self.clock.t += 12 * 3600 + 1
         self.assertIsNone(self.sessions.user(self.token))
+
+    def test_password_from_stale_request_cannot_overwrite_admin_reset(self):
+        users.reset_password(self.conn, self.admin, "local", self.admin.id, "temp-pass1")
+        with self.assertRaises(Invalid):
+            users.change_own_password(self.conn, self.admin, "ip", "adminpass1", "changed1")
+        self.assertTrue(self.login("admin", "temp-pass1").must_change)
+
+    def test_corrupt_config_disables_web_without_changing_first_start(self):
+        self.assertTrue(settings.current()["web_enabled"])
+        with open(um._CONFIG_PATH, "w") as config:
+            config.write("{broken")
+        self.assertFalse(settings.current()["web_enabled"])
+        with open(um._CONFIG_PATH) as config:
+            self.assertEqual(config.read(), "{broken")
+
+    def test_malformed_web_flag_does_not_enable_panel(self):
+        um.update_config({"web_enabled": "false"})
+        self.assertIs(settings.current()["web_enabled"], False)
+
+    def test_stale_station_form_cannot_restore_revoked_permissions(self):
+        uid = users.create_user(self.conn, self.admin, "ip", "ivan", "Иван", "startpass", {"view", "delete"})
+        user = next(u for u in users.list_users(self.conn, self.admin) if u.id == uid)
+        users.update_user(self.conn, self.admin, "ip", uid, "Иван", {"view"}, True)
+        with self.assertRaises(Invalid):
+            users.update_user(self.conn, self.admin, "local", uid, "Иванов", user.permissions, True, user)
+        refreshed = next(u for u in users.list_users(self.conn, self.admin) if u.id == uid)
+        self.assertEqual(refreshed.permissions, {"view"})
 
     def test_disabled_user_session_dies(self):
         uid = users.create_user(self.conn, self.admin, "ip", "ivan", "Иван", "startpass", {"view"})
@@ -133,7 +164,7 @@ class ServicesTest(WebDb):
     def test_user_without_right_is_denied(self):
         users.create_user(self.conn, self.admin, "ip", "ivan", "", "startpass", {"view"})
         ivan = self.login("ivan", "startpass")
-        users.change_own_password(self.conn, ivan, "ip", "startpass", "newpass12")
+        self.change_password(ivan, "startpass", "newpass12")
         ivan = self.sessions.user(self.token)
         with self.assertRaises(Denied):
             users.list_users(self.conn, ivan)

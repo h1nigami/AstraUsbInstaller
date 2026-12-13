@@ -326,6 +326,7 @@ class GuiConfigTest(unittest.TestCase):
              mock.patch.object(um, "_CONFIG_PATH", self.cfg_path), \
              mock.patch.object(um, "DEST_BASE", os.path.join(self.tmpdir.name, "archive")), \
              mock.patch.object(gui_mod.App, "_start_monitor"), \
+             mock.patch.object(gui_mod.App, "_start_web"), \
              mock.patch.object(gui_mod.App, "_poll_queue"), \
              mock.patch.object(gui_mod.App, "_check_lock_timeout"), \
              mock.patch.object(gui_mod.App, "_start_update_status_watch"):

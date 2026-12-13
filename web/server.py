@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import ssl
 import threading
 import traceback
@@ -81,14 +82,16 @@ def _query(q):
 
 
 def _search(p, h, conn, user, q):
-    files = archive.search_files(conn, user, p.get_root(), _query(q))
+    files = archive.search_files(conn, user, p.get_root(), _query(q),
+                                 cancelled=h.server.stopping.is_set)
     for f in files:
         del f["path"]
     return {"files": files, "limit": 500}
 
 
 def _days(p, h, conn, user, q):
-    return {"days": archive.day_counts(conn, user, p.get_root(), _query(q))}
+    return {"days": archive.day_counts(conn, user, p.get_root(), _query(q),
+                                        cancelled=h.server.stopping.is_set)}
 
 
 def _devices(p, h, conn, user, q):
@@ -126,7 +129,8 @@ def _logout(p, h, conn, user, b):
 
 
 def _password(p, h, conn, user, b):
-    users.change_own_password(conn, user, h.ip, b.get("old"), b.get("new"))
+    password_hash = users.change_own_password(conn, user, h.ip, b.get("old"), b.get("new"))
+    h.new_cookie = p.sessions.renew(h.token, password_hash)
     return {}
 
 
@@ -249,6 +253,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         cookie = getattr(self, "new_cookie", None)
         if cookie is not None:
+            self.new_cookie = None
             self.send_header("Set-Cookie", f"sid={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict"
                              + ("" if cookie else "; Max-Age=0"))
         self.end_headers()
@@ -273,6 +278,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.panel.sessions.user(self.token) if self.token else None
 
     def _call(self, func, path, data):
+        if self.server.stopping.is_set():
+            raise _Unauthorized()
         user = self._session()
         if path not in NO_SESSION:
             if user is None:
@@ -448,10 +455,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
         archive.zip_stream(root, keys, self.wfile)
 
 
-class _TLSServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    # На Windows SO_REUSEADDR позволяет занять чужой порт — там не включаем.
+class _PanelServer(http.server.ThreadingHTTPServer):
+    # server_close дожидается обработчиков до сброса базы или смены порта.
+    daemon_threads = False
     allow_reuse_address = os.name != "nt"
+
+    def server_activate(self):
+        self.stopping = threading.Event()
+        self._connections = set()
+        self._connections_lock = threading.Lock()
+        super().server_activate()
+
+    def finish_request(self, request, client_address):
+        with self._connections_lock:
+            if self.stopping.is_set():
+                return
+            self._connections.add(request)
+        try:
+            if isinstance(request, ssl.SSLSocket):
+                request.do_handshake()
+            super().finish_request(request, client_address)
+        finally:
+            with self._connections_lock:
+                self._connections.discard(request)
+
+    def shutdown(self):
+        self.stopping.set()
+        with self._connections_lock:
+            for connection in self._connections:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # Клиент уже отключился.
+        super().shutdown()
+
+
+class _TLSServer(_PanelServer):
     request_timeout = 60
     # Потоки живут в процессе, который копирует архив: медленные клиенты из
     # интернета не должны исчерпать их. Лишние соединения сразу закрываются.
@@ -479,19 +518,11 @@ class _TLSServer(http.server.ThreadingHTTPServer):
 
     def finish_request(self, request, client_address):
         request.settimeout(self.request_timeout)
-        secure = self.ctx.wrap_socket(request, server_side=True)
-        try:
-            self.RequestHandlerClass(secure, client_address, self)
-        finally:
-            secure.close()
+        with self.ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as secure:
+            super().finish_request(secure, client_address)
 
     def handle_error(self, request, client_address):
         pass  # обрывы и неудачные рукопожатия из интернета — обычное дело
-
-
-class _RedirectServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = os.name != "nt"
 
 
 class _Redirect(http.server.BaseHTTPRequestHandler):
@@ -526,7 +557,7 @@ class WebPanel:
         return self._https.server_address[1] if self._https else None
 
     def _serve(self, server):
-        threading.Thread(target=server.serve_forever, daemon=True, name="web-panel").start()
+        threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True, name="web-panel").start()
         return server
 
     def _bind(self, port, ctx, host):
@@ -537,7 +568,7 @@ class WebPanel:
 
     def _bind_redirect(self, host):
         try:
-            redirect = _RedirectServer((host, 80), _Redirect)
+            redirect = _PanelServer((host, 80), _Redirect)
         except OSError as error:
             print(f"Веб-панель: перенаправление с порта 80 не запущено: {error}", flush=True)
             return None
@@ -580,6 +611,7 @@ class WebPanel:
     def stop(self):
         with self._lock:
             self._close()
+            self.sessions.revoke_all()
 
     def addresses(self):
         if not self.port:
