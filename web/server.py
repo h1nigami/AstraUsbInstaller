@@ -53,6 +53,18 @@ def _int(value, name):
     return value
 
 
+def _device_id(value):
+    # Старые клиенты отправляли числа. За пределами точности Number
+    # принимаем только десятичные строки, как в ответах API.
+    if type(value) is int and 0 < value < 2 ** 53:
+        return value
+    if isinstance(value, str):
+        number = usb_monitor._positive_id(value)
+        if number is not None:
+            return number
+    raise Invalid("Некорректный номер регистратора")
+
+
 # --- обработчики API: (panel, handler, conn, user, данные) -> объект JSON ---------
 
 def _me(p, h, conn, user, q):
@@ -70,13 +82,14 @@ def _bays(p, h, conn, user, q):
     count = settings.current()["bay_count"]
     states = p.bays_source() or []
     persons = dict(conn.execute("SELECT id, person FROM devices"))  # ФИО сотрудника, закреплённого за регистратором
-    bays = [{**asdict(s), "person": persons.get(s.device_id) or s.person} for s in states]
+    bays = [{**asdict(s), "device_id": str(s.device_id) if s.device_id is not None else None,
+             "person": persons.get(s.device_id) or s.person} for s in states]
     return {"bays": bays, "count": max(count, len(states)), "disk": disk}
 
 
 def _query(q):
     device = q.get("device_id", "")
-    return archive.Query(text=q.get("text", ""), device_id=int(device) if device.isdigit() else None,
+    return archive.Query(text=q.get("text", ""), device_id=_device_id(device) if device else None,
                           person=q.get("person", ""), department=q.get("department", ""),
                           date_from=q.get("date_from", ""), date_to=q.get("date_to", ""),
                           kind=q.get("kind", ""), only_kept=q.get("only_kept") == "1")
@@ -87,6 +100,7 @@ def _search(p, h, conn, user, q):
                                  cancelled=h.server.stopping.is_set)
     for f in files:
         del f["path"]
+        f["device_id"] = str(f["device_id"])
     return {"files": files, "limit": 500}
 
 
@@ -96,8 +110,18 @@ def _days(p, h, conn, user, q):
 
 
 def _devices(p, h, conn, user, q):
-    return {"devices": [asdict(d) for d in devices.list_devices(conn, user)],
-            "staff": [asdict(e) for e in staff.list_staff(conn, user)],
+    return {"devices": [{**asdict(d), "id": str(d.id)} for d in devices.list_devices(conn, user)],
+            "staff": devices.assignment_options(conn, user)}
+
+
+def _archive_filters(p, h, conn, user, q):
+    rows = archive.filter_options(conn, user)
+    return {"devices": [{"id": str(uid), "name": name, "person": person} for uid, name, person, _ in rows],
+            "departments": sorted({department for _, _, _, department in rows if department})}
+
+
+def _staff(p, h, conn, user, q):
+    return {"staff": [asdict(e) for e in staff.list_staff(conn, user)],
             "departments": staff.departments(conn, user)}
 
 
@@ -150,19 +174,19 @@ def _delete(p, h, conn, user, b):
 
 
 def _rename(p, h, conn, user, b):
-    devices.rename(conn, user, h.ip, _int(b.get("id"), "id"), b.get("name"))
+    devices.rename(conn, user, h.ip, _device_id(b.get("id")), b.get("name"))
     return {}
 
 
 def _assign(p, h, conn, user, b):
     employee = b.get("employee_id")
-    devices.assign(conn, user, h.ip, _int(b.get("id"), "id"),
+    devices.assign(conn, user, h.ip, _device_id(b.get("id")),
                    None if employee is None else _int(employee, "employee_id"))
     return {}
 
 
 def _clean(p, h, conn, user, b):
-    deleted, freed = devices.clean_videos(conn, user, h.ip, _int(b.get("id"), "id"))
+    deleted, freed = devices.clean_videos(conn, user, h.ip, _device_id(b.get("id")))
     return {"deleted": deleted, "freed": freed}
 
 
@@ -215,6 +239,7 @@ def _user_reset(p, h, conn, user, b):
 
 
 GET = {"/api/me": _me, "/api/bays": _bays, "/api/search": _search, "/api/days": _days, "/api/devices": _devices,
+       "/api/archive/filters": _archive_filters, "/api/staff": _staff,
        "/api/audit": _audit, "/api/settings": _settings, "/api/users": _users}
 POST = {"/api/login": _login, "/api/logout": _logout, "/api/password": _password,
         "/api/notes/comment": _comment, "/api/notes/keep": _keep, "/api/delete": _delete,

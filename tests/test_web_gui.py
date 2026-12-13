@@ -9,7 +9,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.test_web_repositories import WebDb
-from web.repositories import users
+from web.repositories import db, devices, staff, users
 
 try:
     import gui as gui_mod
@@ -62,6 +62,27 @@ class WebTabTest(WebDb):
     def test_opening_tab_loads_web_changes(self):
         self.app._on_tab_changed(None)
         self.assertEqual([u.login for u in self.app._web_users.values()], ["ivan"])
+
+    def test_manual_person_change_breaks_only_the_old_assignment(self):
+        self.add_device(25)
+        employee = staff.create(self.conn, "Прежний", "123", "Смена")
+        devices.assign(self.conn, 25, employee)
+        app = self.app
+        app.edit_dev_id = mock.Mock()
+        app.edit_dev_id.get.return_value = "25"
+        app.edit_person = mock.Mock()
+        app._device_label = mock.Mock(return_value="25")
+        app._get_db = db.connect
+        app._refresh_devices = app._refresh_search_filters = mock.Mock()
+        with mock.patch.object(gui_mod, "messagebox"):
+            app.edit_person.get.return_value = "Прежний"
+            app._assign_person()
+            self.assertEqual(devices.list_all(self.conn)[0].employee_id, employee)
+            app.edit_person.get.return_value = "Новый"
+            app._assign_person()
+        staff.update(self.conn, employee, "Другое ФИО", "123", "Смена")
+        device, = devices.list_all(self.conn)
+        self.assertEqual((device.person, device.employee_id), ("Новый", None))
 
     def test_unlocking_tab_loads_web_changes(self):
         self.app.tabs_unlocked = False

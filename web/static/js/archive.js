@@ -40,7 +40,7 @@ export function mount(view, ctx) {
   ].filter(Boolean);
   selbar.append(...buttons);
 
-  guard(api.get("/api/devices")).then((data) => {
+  guard(api.get("/api/archive/filters")).then((data) => {
     if (!data) return;
     for (const d of data.devices) {
       f.device.append(el("option", { value: d.id }, `№ ${d.id}${d.person ? `, ${d.person}` : d.name ? `, ${d.name}` : ""}`));
@@ -120,31 +120,43 @@ export function mount(view, ctx) {
   }
 
   async function comment() {
-    const first = rows.find((r) => r.key === keys()[0]);
+    const batch = keys();
+    const first = rows.find((r) => r.key === batch[0]);
     const text = el("textarea", { rows: 4, maxLength: 500, value: first?.comment || "" });
-    const ok = await modal(`Комментарий к файлам: ${selected.size}`, field("Текст (пусто — убрать)", text), [
+    let saved;
+    const ok = await modal(`Комментарий к файлам: ${batch.length}`, field("Оставьте поле пустым, чтобы убрать комментарий", text), [
       { label: "Отмена", kind: "ghost" },
-      { label: "Сохранить", action: () => api.post("/api/notes/comment", { keys: keys(), text: text.value }) }]);
+      { label: "Сохранить", action: () => {
+        saved = text.value.trim();
+        return api.post("/api/notes/comment", { keys: batch, text: saved });
+      } }]);
     if (!ok) return;
-    rows.forEach((r) => { if (selected.has(r.key)) r.comment = text.value.trim(); });
+    rows.forEach((r) => { if (batch.includes(r.key)) r.comment = saved; });
     toast("Комментарий сохранён");
     render();
   }
 
   async function keep(value) {
-    if (await guard(api.post("/api/notes/keep", { keys: keys(), keep: value })) === undefined) return;
-    rows.forEach((r) => { if (selected.has(r.key)) { r.fresh = value && !r.keep; r.keep = value; } });
-    toast(value ? `Отмечено «не стирать»: ${selected.size}` : `Отметка снята: ${selected.size}`);
+    const batch = new Set(selected);
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      if (await guard(api.post("/api/notes/keep", { keys: [...batch], keep: value })) === undefined) return;
+    } finally {
+      buttons.forEach(b => { b.disabled = false; });
+    }
+    rows.forEach((r) => { if (batch.has(r.key)) { r.fresh = value && !r.keep; r.keep = value; } });
+    toast(value ? `Отмечено «не стирать»: ${batch.size}` : `Отметка снята: ${batch.size}`);
     render();
   }
 
   async function remove() {
+    const batch = keys();
     const kept = rows.filter((r) => selected.has(r.key) && r.keep).length;
     const ok = await confirmDialog("Стереть записи?",
-      `Будет стёрто файлов: ${selected.size - kept}. ${kept ? `С отметкой «не стирать» останутся: ${kept}. ` : ""}Восстановить их будет нельзя.`,
+      `Будет стёрто файлов: ${batch.length - kept}. ${kept ? `С отметкой «не стирать» останутся: ${kept}. ` : ""}Восстановить их будет нельзя.`,
       "Стереть", true);
     if (!ok) return;
-    const res = await guard(api.post("/api/delete", { keys: keys() }));
+    const res = await guard(api.post("/api/delete", { keys: batch }));
     if (!res) return;
     toast(`Стёрто: ${res.deleted}${res.kept ? `, пропущено с отметкой: ${res.kept}` : ""}${res.missing ? `, уже не было: ${res.missing}` : ""}${res.failed ? `, не удалось стереть: ${res.failed}` : ""}`);
     search();

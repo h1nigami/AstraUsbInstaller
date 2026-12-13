@@ -278,6 +278,67 @@ class ServerTest(WebDb):
         self.assertEqual(ivan.get("/api/file?key=Device1/a.mp4", raw=True)[0].status, 200)
         self.assertEqual(ivan.get("/api/users")[0].status, 403)
 
+    def test_staff_only_can_read_directory_without_archive_or_devices(self):
+        user = self.user(["staff"])
+        resp, _ = user.post("/api/staff", {"full_name": "Иван", "tab_no": "123", "department": "Тест"})
+        self.assertEqual(resp.status, 200)
+        resp, directory = user.get("/api/staff")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(directory["staff"][0]["tab_no"], "123")
+        self.assertEqual(directory["departments"], ["Тест"])
+        for path in ("/api/devices", "/api/search", "/api/archive/filters"):
+            self.assertEqual(user.get(path)[0].status, 403)
+
+    def test_device_manager_sees_assignment_options_without_staff_numbers(self):
+        _, employee = self.admin.post("/api/staff", {"full_name": "Иван", "tab_no": "123", "department": "Тест"})
+        manager = self.user(["devices"])
+        resp, data = manager.get("/api/devices")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(data["staff"], [{"id": employee["id"], "full_name": "Иван", "department": "Тест"}])
+        self.assertEqual(manager.get("/api/staff")[0].status, 403)
+        self.assertEqual(manager.get("/api/search")[0].status, 403)
+        self.assertEqual(manager.post("/api/devices/assign", {"id": "1", "employee_id": employee["id"]})[0].status, 200)
+        self.assertEqual(manager.post("/api/devices/rename", {"id": 1, "name": "Первый"})[0].status, 200)
+        self.assertEqual(manager.post("/api/devices/clean", {"id": "1"})[0].status, 403)
+
+    def test_view_only_has_archive_filters_without_directory(self):
+        self.admin.post("/api/staff", {"full_name": "Иван", "tab_no": "123", "department": "Чужое"})
+        user = self.user(["view"])
+        self.assertEqual(user.get("/api/devices")[0].status, 403)
+        self.assertEqual(user.get("/api/staff")[0].status, 403)
+        resp, data = user.get("/api/archive/filters")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(data, {"devices": [{"id": "1", "name": "", "person": "Петров"}], "departments": []})
+
+    def test_adjacent_64bit_devices_keep_distinct_ids_through_cleanup(self):
+        first, second = 9007199254740992, 9007199254740993
+        for uid in (first, second):
+            self.add_device(uid)
+            folder = os.path.join(self.root, f"Device{uid}")
+            os.mkdir(folder)
+            with open(os.path.join(folder, "clip.mp4"), "wb") as out:
+                out.write(b"clip")
+        self.panel.bays_source = lambda: [BayState(1, second, str(second), "", "done", 100, "", "sdb")]
+        self.assertEqual(self.admin.get("/api/bays")[1]["bays"][0]["device_id"], str(second))
+        for path in ("/api/devices", "/api/archive/filters"):
+            self.assertEqual([row["id"] for row in self.admin.get(path)[1]["devices"]],
+                             ["1", "9007199254740992", "9007199254740993"])
+        rows = self.admin.get("/api/search?device_id=9007199254740993")[1]["files"]
+        self.assertEqual([r["device_id"] for r in rows], ["9007199254740993"])
+        uid = rows[0]["device_id"]
+        self.assertEqual(self.admin.post("/api/devices/rename", {"id": uid, "name": "Второй"})[0].status, 200)
+        self.assertEqual(self.admin.post("/api/devices/clean", {"id": uid})[1]["deleted"], 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, f"Device{first}", "clip.mp4")))
+        self.assertFalse(os.path.exists(os.path.join(self.root, f"Device{second}", "clip.mp4")))
+
+    def test_rejects_lossy_device_numbers_and_invalid_filters(self):
+        self.add_device(9007199254740992)
+        for value in (9007199254740992, True, 1.0, "0", "-1", "9223372036854775808", "1.5", "x"):
+            self.assertEqual(self.admin.post("/api/devices/rename", {"id": value, "name": "X"})[0].status, 400)
+        for query in ("abc", "-2", "0", "9223372036854775808"):
+            for path in ("/api/search", "/api/days"):
+                self.assertEqual(self.admin.get(f"{path}?device_id={query}")[0].status, 400)
+
     def test_range_requests(self):
         resp, data = self.admin.get("/api/file?key=Device1/a.mp4", headers={"Range": "bytes=2-"}, raw=True)
         self.assertEqual((resp.status, resp.getheader("Content-Range"), data), (206, "bytes 2-9/10", b"23456789"))

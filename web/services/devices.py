@@ -11,8 +11,13 @@ def _device(conn, device_id):
 
 
 def list_devices(conn, actor):
-    auth.require(actor, "view")
+    auth.require(actor, "devices")
     return repo.list_all(conn)
+
+
+def assignment_options(conn, actor):
+    auth.require(actor, "devices")
+    return [{"id": e.id, "full_name": e.full_name, "department": e.department} for e in staff.list_all(conn)]
 
 
 def rename(conn, actor, ip, device_id, name):
@@ -36,6 +41,7 @@ def assign(conn, actor, ip, device_id, employee_id):
 
 def clean_videos(conn, actor, ip, device_id):
     """Стереть все видео регистратора, кроме отмеченных «не стирать»."""
+    auth.require(actor, "devices")
     auth.require(actor, "delete")
     _device(conn, device_id)
     try:

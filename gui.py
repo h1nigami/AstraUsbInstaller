@@ -1955,7 +1955,9 @@ class App:
         label = self._device_label(dev_id)
         conn = self._get_db()
         try:
-            conn.execute("UPDATE devices SET person = ? WHERE id = ?", (person, int(dev_id)))
+            conn.execute("""UPDATE devices SET person = ?,
+                            employee_id = CASE WHEN person = ? THEN employee_id END
+                            WHERE id = ?""", (person, person, int(dev_id)))
             conn.commit()
             print(f"Устройство {dev_id}: закреплено за «{person}»", flush=True)
             messagebox.showinfo("Готово", f"{label} назначен на {person or '(не указан)'}")

@@ -39,8 +39,13 @@ def _bound(value, end):
 
 def _devices(conn):
     rows = conn.execute("""SELECT d.id, d.name, d.person, COALESCE(e.department, '')
-                           FROM devices d LEFT JOIN employees e ON e.id = d.employee_id""")
+                           FROM devices d LEFT JOIN employees e ON e.id = d.employee_id ORDER BY d.id""")
     return {row[0]: row for row in rows}
+
+
+def filter_options(conn, actor):
+    auth.require(actor, "view")
+    return _devices(conn).values()
 
 
 def _matches(conn, root, q, cancelled):
