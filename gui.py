@@ -1411,16 +1411,18 @@ class App:
         )
         if not new_path:
             return
-        # Системный диск не может быть назначением архива.
-        if not ensure_dest_marker(new_path):
-            messagebox.showerror(
-                "Ошибка",
-                f"Папка недоступна для архива:\n{new_path}\n\n"
-                "Выберите папку на отдельном подключённом диске. "
-                "Запись архива на системный диск запрещена.")
+        try:
+            with usb_monitor.operation_guard(exclusive=True):
+                if not ensure_dest_marker(new_path):
+                    raise OSError(f"Папка недоступна для архива:\n{new_path}\n\n"
+                                  "Выберите папку на отдельном подключённом диске. "
+                                  "Запись архива на системный диск запрещена.")
+                saved = _update_config(describe_dest_path(new_path), remove_keys=(
+                    "backup_dest", "backup_mount_relpath", "backup_fs_uuid", "backup_device_serial"))
+        except OSError as error:
+            messagebox.showerror("Ошибка", str(error), parent=self.root)
             return
-        if not _update_config(describe_dest_path(new_path), remove_keys=(
-                "backup_dest", "backup_mount_relpath", "backup_fs_uuid", "backup_device_serial")):
+        if not saved:
             messagebox.showerror("Ошибка", CONFIG_ERROR, parent=self.root)
             return
         self.backup_dest_var.set(new_path)

@@ -60,8 +60,9 @@ def _me(p, h, conn, user, q):
 def _bays(p, h, conn, user, q):
     auth.require(user, "view")
     try:
-        usage = shutil.disk_usage(p.get_root())
-        disk = {"free": usage.free, "total": usage.total}
+        with usb_monitor._maintenance_archive(p.get_root()) as directory:
+            usage = shutil.disk_usage(directory)
+            disk = {"free": usage.free, "total": usage.total}
     except (OSError, TypeError):
         disk = None
     count = settings.current()["bay_count"]

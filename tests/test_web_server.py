@@ -16,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import usb_monitor as um
 from tests.test_web_repositories import WebDb
 from web.models.bay import BayState
 from web.services import auth
@@ -68,6 +69,11 @@ class ServerTest(WebDb):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
+        um.update_config({"backup_dest": self.root})
+        allowed = mock.patch.object(um, "_require_archive_device")
+        allowed.start()
+        self.addCleanup(allowed.stop)
+        self.assertTrue(um.ensure_dest_marker(self.root))
         os.makedirs(os.path.join(self.root, "Device1"))
         with open(os.path.join(self.root, "Device1", "a.mp4"), "wb") as f:
             f.write(b"0123456789")
@@ -134,6 +140,11 @@ class ServerTest(WebDb):
         extra = socket.create_connection(("127.0.0.1", self.panel.port), timeout=5)
         self.addCleanup(extra.close)
         self.assertEqual(extra.recv(10), b"")  # лишнее соединение сразу закрыто
+
+    def test_disk_usage_requires_confirmed_destination(self):
+        self.assertIsNotNone(self.admin.get("/api/bays")[1]["disk"])
+        os.unlink(os.path.join(self.root, um.DEST_MARKER_FILE))
+        self.assertIsNone(self.admin.get("/api/bays")[1]["disk"])
 
     def test_bays_and_page(self):
         resp, body = self.admin.get("/api/bays")

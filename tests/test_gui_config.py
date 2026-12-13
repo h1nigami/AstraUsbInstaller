@@ -43,6 +43,16 @@ class GuiConfigTest(unittest.TestCase):
     def test_load_config_missing_file_returns_empty_dict(self):
         self.assertEqual(gui_mod._load_config(), {})
 
+    def test_cannot_switch_archive_while_copying(self):
+        app = mock.Mock()
+        with mock.patch.object(um, "DB_PATH", os.path.join(self.tmpdir.name, "db")), \
+             mock.patch.object(gui_mod.filedialog, "askdirectory", return_value=self.tmpdir.name), \
+             mock.patch.object(gui_mod, "ensure_dest_marker", return_value=True), \
+             mock.patch.object(gui_mod, "update_log_location"), \
+             mock.patch.object(gui_mod, "messagebox"), um.operation_guard():
+            gui_mod.App._change_backup_dest(app)
+        self.assertNotIn("backup_dest", gui_mod._load_config())
+
     def test_save_then_load_roundtrip(self):
         gui_mod._save_config({"a": 1})
         self.assertEqual(gui_mod._load_config(), {"a": 1})
