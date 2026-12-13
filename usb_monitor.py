@@ -2746,7 +2746,7 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
         known = get_removable_drives()
 
     _update_connected_devices(known)
-    if _safe_removal:
+    if _safe_removal or _offline_hold:
         known = {} if is_linux else set()
     # Метка файловой системы принятых карт. По ней после сбоя шины отличаем
     # вернувшуюся карту от новой, вставленной под тем же именем устройства.
