@@ -206,10 +206,6 @@ class OfflineHoldTest(unittest.TestCase):
                     um.set_offline_hold(False)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class BusGlitchTest(unittest.TestCase):
     """Дешёвый хаб при выдёргивании одного устройства передёргивает всю
     линейку. Разовая пропажа всех портов — сбой шины, а не десять
@@ -218,16 +214,24 @@ class BusGlitchTest(unittest.TestCase):
     def _run(self, gap_polls, bus_grace, swap_cards=False, started=None):
         interval = 0.05
         devs = ["sda1", "sdb1", "sdc1"]
-        present = list(devs)
-        polls = {"n": 0}
-        generation = {"n": 1}
+        polls = 0
+        generation = 1
 
         def fake_get_partitions():
-            polls["n"] += 1
-            return {d: None for d in present}
+            # Отсчитываем опросы после инициализации базы. На медленном диске
+            # первая линейка иначе успевала исчезнуть ещё до запуска монитора.
+            nonlocal polls, generation
+            polls += 1
+            if 6 < polls <= 6 + gap_polls:
+                return {}
+            if swap_cards and polls > 6 + gap_polls:
+                generation = 2
+            if polls >= 6 + gap_polls + 8:
+                stop_event.set()
+            return dict.fromkeys(devs)
 
         def fake_uuid(devpath):
-            return f"{devpath}-card{generation['n']}"
+            return f"{devpath}-card{generation}"
 
         def fake_copy_task_linux(devname, mountpoint, progress_obj, task_id, progress_queue=None):
             if started is not None:
@@ -245,21 +249,13 @@ class BusGlitchTest(unittest.TestCase):
                  mock.patch.object(um, "BUS_GLITCH_GRACE", bus_grace), \
                  mock.patch.object(um, "MOUNT_BASE", mount_base), \
                  mock.patch.object(um, "DB_PATH", os.path.join(data_dir, "d.db")), \
+                 mock.patch.object(um, "_CONFIG_PATH", os.path.join(data_dir, "config.json")), \
+                 mock.patch.object(um, "_cleanup_dead_mounts"), \
+                 mock.patch.object(um, "_repair_archive_ownership"), \
                  mock.patch.object(um, "_get_linux_partitions", side_effect=fake_get_partitions), \
                  mock.patch.object(um, "_get_filesystem_uuid", side_effect=fake_uuid), \
                  mock.patch.object(um, "copy_task_linux", fake_copy_task_linux):
-                t = threading.Thread(target=um.monitor_usb,
-                                     args=(interval, stop_event, pq), daemon=True)
-                t.start()
-                time.sleep(interval * 6)
-                present.clear()                      # вся линейка пропала разом
-                time.sleep(interval * gap_polls)
-                if swap_cards:
-                    generation["n"] = 2              # вставили другие карты
-                present.extend(devs)                 # шина вернулась целиком
-                time.sleep(interval * 8)
-                stop_event.set()
-                t.join(timeout=5)
+                um.monitor_usb(interval, stop_event, pq)
 
         removed = []
         while True:
@@ -287,3 +283,7 @@ class BusGlitchTest(unittest.TestCase):
         self.assertEqual(sorted(removed), ["sda1", "sdb1", "sdc1"])
         for dev in ("sda1", "sdb1", "sdc1"):
             self.assertEqual(started.count(dev), 2, f"{dev}: новая карта не выгружена")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
