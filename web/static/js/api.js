@@ -20,7 +20,10 @@ async function call(method, path, body, asBlob) {
     unauthorized();
     throw new ApiError("Войдите заново", 401);
   }
-  if (resp.ok && asBlob) return resp.blob();
+  if (resp.ok && asBlob) {
+    try { return await resp.blob(); }
+    catch { throw new ApiError("Скачивание прервано. Обновите список файлов и повторите попытку.", 0); }
+  }
   const isJson = (resp.headers.get("content-type") || "").includes("json");
   const data = isJson ? await resp.json() : null;
   if (!resp.ok) throw new ApiError((data && data.error) || `Ошибка ${resp.status}`, resp.status);

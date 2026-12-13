@@ -59,6 +59,21 @@ def _selected_archive(body):
     return body.get("archive_id") or ""
 
 
+@contextmanager
+def _search_archive(panel, user):
+    """Долгий поиск не блокирует смену диска. Устаревший результат отбрасываем."""
+    auth.require(user, "view")
+    with _open_archive(panel) as directory:
+        token = usb_monitor.archive_token(directory)
+        yield directory, token
+        try:
+            if token == usb_monitor.archive_token(panel.get_root()):
+                return
+        except OSError:
+            pass
+        raise Invalid("Архив изменился. Повторите поиск")
+
+
 def _int(value, name):
     if type(value) is not int:
         raise Invalid(f"Неверное поле «{name}»")
@@ -108,9 +123,7 @@ def _query(q):
 
 
 def _search(p, h, conn, user, q):
-    auth.require(user, "view")
-    with _open_archive(p) as directory:
-        archive_id = usb_monitor.archive_token(directory)
+    with _search_archive(p, user) as (directory, archive_id):
         files = archive.search_files(conn, user, directory, _query(q), cancelled=h.server.stopping.is_set)
     for f in files:
         del f["path"]
@@ -119,8 +132,7 @@ def _search(p, h, conn, user, q):
 
 
 def _days(p, h, conn, user, q):
-    auth.require(user, "view")
-    with _open_archive(p) as directory:
+    with _search_archive(p, user) as (directory, _):
         return {"days": archive.day_counts(conn, user, directory, _query(q), cancelled=h.server.stopping.is_set)}
 
 
@@ -272,6 +284,21 @@ POST = {"/api/login": _login, "/api/logout": _logout, "/api/password": _password
         "/api/users": _user_save, "/api/users/reset": _user_reset}
 NO_SESSION = {"/api/login"}
 MUST_CHANGE_ALLOWED = {"/api/me", "/api/password", "/api/logout"}
+
+
+class _ChunkedWriter:
+    """HTTP/1.1 для ZIP неизвестного размера. Последний блок отправляем только при успехе."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, data):
+        if data:
+            self.stream.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self):
+        self.stream.flush()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -432,7 +459,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             auth.require(user, "download" if download or not playable else "view")
             with _open_archive(self.panel, query.get("archive_id")) as directory:
                 path = archive.resolve(directory, key)
-                return self._send_file(user, path, key, download or not playable)
+                with open(path, "rb") as source:
+                    return self._send_file(user, source, key, download or not playable)
         except _Unauthorized:
             return self._json(401, {"error": "Войдите заново"})
         except Denied as error:
@@ -442,8 +470,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (FileNotFoundError, TypeError):
             return self._json(404, {"error": "Файл не найден"})
 
-    def _send_file(self, user, path, key, download):
-        size = os.path.getsize(path)
+    def _send_file(self, user, source, key, download):
+        size = os.fstat(source.fileno()).st_size
         start, end, status = 0, size - 1, 200
         match = RANGE_RE.match(self.headers.get("Range", ""))
         if match and (match.group(1) or match.group(2)):
@@ -466,19 +494,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if status == 206:
             extra["Content-Range"] = f"bytes {start}-{end}/{size}"
         if download:
-            name = urllib.parse.quote(os.path.basename(path))
+            name = urllib.parse.quote(os.path.basename(key))
             extra["Content-Disposition"] = f"attachment; filename*=UTF-8''{name}"
-        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        ctype = mimetypes.guess_type(key)[0] or "application/octet-stream"
+        source.seek(start)
         self._headers(status, ctype, end - start + 1, extra)
-        with open(path, "rb") as f:
-            f.seek(start)
-            left = end - start + 1
-            while left > 0:
-                chunk = f.read(min(CHUNK, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+        left = end - start + 1
+        while left > 0:
+            chunk = source.read(min(CHUNK, left))
+            if not chunk:
+                self.close_connection = True
+                break
+            self.wfile.write(chunk)
+            left -= len(chunk)
 
     def _zip(self):
         try:
@@ -509,12 +537,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             audit.record(conn, user.login, self.ip, "zip", ", ".join(keys[:20]), f"файлов: {len(keys)}")
         finally:
             conn.close()
-        # Размер архива заранее неизвестен: отдаём потоком и закрываем соединение.
         self.close_connection = True
         self._headers(200, "application/zip", None, {
             "Content-Disposition": "attachment; filename=\"bestcam.zip\"",
-            "Cache-Control": "no-store", "Connection": "close"})
-        archive.zip_stream(root, keys, self.wfile)
+            "Cache-Control": "no-store", "Connection": "close", "Transfer-Encoding": "chunked"})
+        try:
+            archive.zip_stream(root, keys, _ChunkedWriter(self.wfile))
+        except OSError as error:
+            # Заголовки уже ушли. Обрыв потока сообщает браузеру, что ZIP неполный.
+            print(f"Веб-панель: передача ZIP прервана: {error}", flush=True)
+            return
+        self.wfile.write(b"0\r\n\r\n")
 
 
 class _PanelServer(http.server.ThreadingHTTPServer):

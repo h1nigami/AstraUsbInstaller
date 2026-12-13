@@ -38,8 +38,10 @@ class Client:
         hdrs.update(headers or {})
         conn.request(method, path, json.dumps(body).encode() if body is not None else None, hdrs)
         resp = conn.getresponse()
-        data = resp.read()
-        conn.close()
+        try:
+            data = resp.read()
+        finally:
+            conn.close()
         cookie = resp.getheader("Set-Cookie")
         if cookie:
             self.cookie = cookie.split(";")[0]
@@ -329,6 +331,35 @@ class ServerTest(WebDb):
         self.assertTrue(os.path.isfile(os.path.join(self.root, key)))
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM file_notes").fetchone()[0], 0)
 
+    def test_switch_during_search_discards_result_from_previous_archive(self):
+        from web.services import archive
+        key = "Device1/a.mp4"
+        before = self.admin.get("/api/search")[1]["archive_id"]
+        resp, _ = self.admin.post("/api/notes/keep", {"keys": [key], "archive_id": before, "keep": True})
+        self.assertEqual(resp.status, 200)
+        original = archive._matches
+
+        def switch_after_scan(*args):
+            yield from original(*args)
+            with um.operation_guard(exclusive=True):
+                self.root = os.path.join(self.root, "second")
+                os.makedirs(os.path.join(self.root, "Device1"))
+                with open(os.path.join(self.root, key), "wb") as target:
+                    target.write(b"other")
+                um.update_config({"backup_dest": self.root})
+                self.assertTrue(um.ensure_dest_marker(self.root))
+
+        with mock.patch.object(archive, "_matches", switch_after_scan):
+            resp, result = self.admin.get("/api/search?only_kept=1")
+        self.assertEqual(resp.status, 400, result)
+        self.assertEqual(self.admin.get("/api/search?only_kept=1")[1]["files"], [])
+        current = self.admin.get("/api/search")[1]
+        self.assertEqual([(r["key"], r["keep"]) for r in current["files"]], [(key, False)])
+        resp, _ = self.admin.post("/api/notes/keep", {"keys": [key], "archive_id": current["archive_id"], "keep": True})
+        self.assertEqual(resp.status, 200)
+        archives = self.conn.execute("SELECT COUNT(DISTINCT archive_id) FROM file_notes WHERE keep=1")
+        self.assertEqual(archives.fetchone()[0], 2)
+
     def test_bays_and_page(self):
         resp, body = self.admin.get("/api/bays")
         self.assertEqual((body["bays"][0]["percent"], body["bays"][0]["person"]), (46, "Петров"))
@@ -415,11 +446,49 @@ class ServerTest(WebDb):
         resp, _ = self.admin.get("/api/file?key=../x", raw=True)
         self.assertEqual(resp.status, 404)
 
+    def test_download_uses_file_opened_before_response(self):
+        from web.services import audit
+        original = audit.record
+
+        def cleanup(*args):
+            try:
+                os.remove(os.path.join(self.root, "Device1", "a.mp4"))
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+            original(*args)
+
+        with mock.patch.object(audit, "record", side_effect=cleanup) as recorded:
+            resp, data = self.admin.get("/api/file?key=Device1/a.mp4&download=1", raw=True)
+        recorded.assert_called_once()
+        self.assertEqual((resp.status, data), (200, b"0123456789"))
+
     def test_zip_streams(self):
-        resp, data = self.admin.post("/api/zip", {"keys": ["Device1/a.mp4"]}, raw=True)
+        keys = ["Device1/a.mp4", "Device1/big.mp4", "Device1/Пустой.txt"]
+        with open(os.path.join(self.root, keys[-1]), "wb"):
+            pass
+        archive_id = self.admin.get("/api/search")[1]["archive_id"]
+        resp, data = self.admin.post("/api/zip", {"keys": keys, "archive_id": archive_id}, raw=True)
         self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Transfer-Encoding"), "chunked")
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            self.assertEqual(z.read("Device1/a.mp4"), b"0123456789")
+            self.assertEqual(z.namelist(), keys)
+            for key in keys:
+                with open(os.path.join(self.root, key), "rb") as source:
+                    self.assertEqual(z.read(key), source.read())
+
+    def test_missing_second_file_breaks_transfer_instead_of_returning_partial_zip(self):
+        from web.services import archive
+        original = archive.zip_stream
+
+        def remove_after_validation(root, keys, out):
+            os.remove(os.path.join(self.root, "Device1", "big.mp4"))
+            return original(root, keys, out)
+
+        body = {"keys": ["Device1/a.mp4", "Device1/big.mp4"]}
+        with mock.patch.object(archive, "zip_stream", side_effect=remove_after_validation):
+            with self.assertRaises(http.client.IncompleteRead):
+                self.admin.post("/api/zip", body, raw=True)
 
     def test_two_clients_in_parallel(self):
         errors = []

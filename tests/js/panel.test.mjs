@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import * as archive from "../../web/static/js/archive.js";
+import * as api from "../../web/static/js/api.js";
 import * as devices from "../../web/static/js/devices.js";
 import * as users from "../../web/static/js/users.js";
 
@@ -140,6 +141,13 @@ test("очистка относится к архиву из списка уст
   layer.button("Стереть").click();
   await pending;
   assert.deepEqual(sent, { id, archive_id: "first" });
+});
+
+test("обрыв ZIP не выдаётся за сохранённый архив", async t => {
+  t.mock.method(globalThis, "fetch", async () => ({
+    ok: true, status: 200, blob: async () => { throw new TypeError("Failed to fetch"); },
+  }));
+  await assert.rejects(api.postBlob("/api/zip", { keys: ["a"], archive_id: "first" }), /Скачивание прервано/);
 });
 
 test("при сохранении прав отправляется исходная карточка", async t => {

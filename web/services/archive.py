@@ -166,10 +166,10 @@ def _mutation(root, expected_archive, *, exclusive=False):
                 if not os.path.samefile(directory, usb_monitor.get_dest_base()):
                     raise Invalid("Папка архива изменилась. Повторите поиск")
                 yield directory
-    except usb_monitor.StationBusy as error:
-        raise Invalid(str(error)) from None
     except OSError as error:
-        raise Invalid(f"Архив недоступен: {error}") from None
+        if error.filename:
+            raise Invalid("Архив недоступен. Проверьте подключение диска") from None
+        raise Invalid(str(error)) from None
 
 
 def set_comment(conn, actor, ip, root, keys, text, *, expected_archive=None):
