@@ -248,13 +248,19 @@ class BusResetTest(unittest.TestCase):
 
     def test_single_bad_file_does_not_abort(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
-            names = self._card(src, 10)
-            bad = names[3]
+            self._card(src, 10)
+            attempts = []
+
+            def fail_fourth(path):
+                # Порядок обхода каталога зависит от файловой системы.
+                attempts.append(path)
+                return len(attempts) == 4
+
             copied, _bytes, backed_up, failed = self._copy_with_failures(
-                src, dst, lambda p: p == bad)
+                src, dst, fail_fourth)
             self.assertEqual(failed, 1, "один сбойный файл — не повод бросать карту")
             self.assertEqual(copied, 9)
-            self.assertNotIn(bad, backed_up, "несостоявшаяся копия не должна удаляться")
+            self.assertNotIn(attempts[3], backed_up, "несостоявшаяся копия не должна удаляться")
 
 
 @mock.patch.object(um, "_require_archive_device", new=lambda device: None)
@@ -330,15 +336,28 @@ class SourceGoneTest(BusResetTest):
     def test_missing_single_file_does_not_abort(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
             names = self._card(src, 10)
-            bad = names[2]
+            attempts = []
+            real_copy = um._copy_archive_file
 
-            def fake(path):
-                raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+            def remove_last(source, target):
+                attempts.append(source)
+                if len(attempts) == len(names):
+                    os.unlink(source)
+                return real_copy(source, target)
 
-            copied, _bytes, _backed, failed = self._copy_with_failures(
-                src, dst, lambda p: p == bad)
+            with mock.patch.object(um, "_copy_archive_file", remove_last):
+                copied, _bytes, backed, failed = um._copy_files(
+                    src, dst, "20260918_120000", 1, 0, 0, None, None, time.time())
             self.assertEqual(failed, 1, "пропавший файл при живой карте — не потеря носителя")
             self.assertEqual(copied, 9)
+            self.assertEqual(backed, set(names) - {attempts[-1]})
+
+    def test_io_error_on_last_read_still_signals_device_loss(self):
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            names = self._card(src, 1)
+            with self.assertRaises(um.DeviceLost):
+                self._copy_with_failures(src, dst, lambda _path: True)
+            self.assertTrue(os.path.isfile(names[0]))
 
 
 class CardReturnTest(unittest.TestCase):
