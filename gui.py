@@ -12,6 +12,7 @@ import time
 import threading
 import traceback
 import tkinter as tk
+from contextlib import closing
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from datetime import datetime, timedelta
 
@@ -302,25 +303,15 @@ class App:
         self._web = WebPanel(on_settings_changed=lambda changed: self.root.after(0, self._on_web_settings, changed))
         self._web_lifecycle = threading.Lock()
         self._reset_in_progress = False
+        self._web_db_ready = False
         self._web_status = tk.StringVar(value="Веб-панель: запуск...")
-        try:
-            conn = web_db.connect()
-            try:
-                web_db.migrate(conn)
-                exit_password = _get_exit_password()
-                if exit_password:
-                    web_auth.ensure_admin(conn, exit_password)
-            finally:
-                conn.close()
-        except sqlite3.Error as error:
-            print(f"Веб-панель: база недоступна: {error}", flush=True)
 
         self._build_ui()
         self.root.bind_all("<Button>", self._touch_activity, add=True)
         self.root.bind_all("<Key>", self._touch_activity, add=True)
         self._poll_queue()
+        self._prepare_web()
         self._start_monitor()
-        self._start_web()
         self._start_update_status_watch()
         self._check_lock_timeout()
         if self._cleanup_enabled:
@@ -2231,8 +2222,33 @@ class App:
 
     # --- Веб-панель ----------------------------------------------------------
 
+    def _prepare_web(self):
+        if self.stop_event.is_set():
+            return
+        try:
+            with closing(web_db.connect()) as conn:
+                web_db.migrate(conn)
+                exit_password = _get_exit_password()
+                if exit_password:
+                    web_auth.ensure_admin(conn, exit_password)
+        except usb_monitor.StationBusy:
+            self._web_status.set("Веб-панель ждёт окончания установки")
+            self.root.after(1000, self._prepare_web)
+            return
+        except (OSError, sqlite3.Error) as error:
+            text = f"Веб-панель не запущена. База недоступна: {error}"
+            print(text, flush=True)
+            self._web_status.set(text)
+            return
+        self._web_db_ready = True
+        self._refresh_web_users()
+        self._start_web()
+
     def _start_web(self):
         """Запустить или перезапустить панель по config.json (в фоне: сертификат создаётся небыстро)."""
+        if not self._web_db_ready:
+            return
+
         def run():
             with self._web_lifecycle:
                 if self._reset_in_progress or self.stop_event.is_set():
@@ -2299,6 +2315,9 @@ class App:
 
     def _web_call(self, func, *args, ok=None):
         """Выполнить действие сервиса панели от имени станции и показать результат."""
+        if not self._web_db_ready:
+            messagebox.showwarning("Веб-панель", self._web_status.get())
+            return None
         try:
             conn = web_db.connect()
             try:
@@ -2361,7 +2380,6 @@ class App:
         self._web_users_tree.bind("<Double-1>", lambda _e: self._edit_selected_web_user())
         self._web_users = {}
         self._load_web_form()
-        self._refresh_web_users()
 
     def _load_web_form(self):
         cfg = web_settings.current()
@@ -2409,6 +2427,8 @@ class App:
         self._apply_web_changes({"web_cert": "", "web_key": ""})
 
     def _refresh_web_users(self):
+        if not self._web_db_ready:
+            return
         users = self._web_call(web_users.list_users) or []
         tree = self._web_users_tree
         tree.delete(*tree.get_children())

@@ -234,14 +234,43 @@ class ArchiveSafety(fixtures.WebDb):
         note = file_notes.get_many(self.conn, [self.key])[um._archive_key(self.key)]
         self.assertEqual((note.comment, note.keep), ("Первая запись", True))
 
-    def test_upgrade_preserves_legacy_notes(self):
+    def _legacy_notes(self):
         self.conn.executescript("""
             DROP TABLE file_notes;
-            CREATE TABLE file_notes (path TEXT PRIMARY KEY, comment TEXT, keep INTEGER,
-                                     updated_by TEXT, updated_at TEXT);
+            CREATE TABLE file_notes (path TEXT PRIMARY KEY, comment TEXT DEFAULT '', keep INTEGER DEFAULT 0,
+                                     updated_by TEXT DEFAULT '', updated_at TEXT DEFAULT '');
         """)
         self.conn.execute("INSERT INTO file_notes VALUES (?, 'До обновления', 1, 'admin', 'x')",
                           (um._archive_key(self.key),))
+        self.conn.commit()
+
+    def test_update_lock_keeps_old_upsert_working_until_install_succeeds(self):
+        self._legacy_notes()
+        with um.operation_guard(exclusive=True):
+            with self.assertRaises(um.StationBusy):
+                db.migrate(self.conn)
+            # Именно так прежняя версия записывает комментарий при откате.
+            self.conn.execute("""INSERT INTO file_notes (path, comment, updated_by, updated_at)
+                                 VALUES (?, 'После отката', 'admin', 'y')
+                                 ON CONFLICT(path) DO UPDATE SET comment = excluded.comment""",
+                              (um._archive_key(self.key),))
+            self.conn.commit()
+        db.migrate(self.conn)
+        note, = file_notes.get_many(self.conn, [self.key]).values()
+        self.assertEqual((note.comment, note.keep), ("После отката", True))
+
+    def test_failed_legacy_migration_leaves_original_table_intact(self):
+        self._legacy_notes()
+        with patch.object(um, "archive_note_id", side_effect=um.sqlite3.OperationalError("config")):
+            with self.assertRaises(um.sqlite3.OperationalError):
+                db.migrate(self.conn)
+        self.assertEqual(tuple(self.conn.execute("SELECT comment, keep FROM file_notes").fetchone()),
+                         ("До обновления", 1))
+        db.migrate(self.conn)
+        self.assertEqual(um.kept_archive_keys(), {um._archive_key(self.key)})
+
+    def test_upgrade_preserves_legacy_notes(self):
+        self._legacy_notes()
         self.conn.execute("INSERT INTO file_notes VALUES (?, 'Карта', 1, 'admin', 'x')",
                           (r"Device31\other.mp4",))
         self.conn.execute("INSERT INTO file_notes VALUES (?, 'Позже', 0, 'admin', 'y')",

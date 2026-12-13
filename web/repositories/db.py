@@ -18,7 +18,11 @@ def connect():
 
 def _migrate_notes(conn):
     """Старые отметки относятся к выбранному на станции архиву."""
-    with conn:
+    if any(row[1] == "archive_id" for row in conn.execute("PRAGMA table_info(file_notes)")):
+        return
+    # До конца проверки установки возможен откат на версию с ON CONFLICT(path).
+    # Установщик и апдейтер держат исключительную блокировку до принятия решения.
+    with usb_monitor.operation_guard(), usb_monitor._reclaim_lock, conn:
         conn.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(file_notes)")}
         if "archive_id" in columns:
@@ -82,8 +86,8 @@ def migrate(conn):
         );
         CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
     """)
-    _migrate_notes(conn)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
     if "employee_id" not in columns:
         conn.execute("ALTER TABLE devices ADD COLUMN employee_id INTEGER")
     conn.commit()
+    _migrate_notes(conn)

@@ -41,6 +41,7 @@ class WebTabTest(WebDb):
         app.root = mock.Mock()
         app._web = mock.Mock()
         app._web_status = mock.Mock()
+        app._web_db_ready = True
         app._web_lifecycle = threading.Lock()
         app._reset_in_progress = False
         app.stop_event = threading.Event()
@@ -62,6 +63,39 @@ class WebTabTest(WebDb):
     def test_opening_tab_loads_web_changes(self):
         self.app._on_tab_changed(None)
         self.assertEqual([u.login for u in self.app._web_users.values()], ["ivan"])
+
+    def test_panel_waits_for_updater_before_migrating_notes(self):
+        app = self.app
+        app._web_db_ready = False
+        self.conn.executescript("""
+            DROP TABLE file_notes;
+            CREATE TABLE file_notes (path TEXT PRIMARY KEY, comment TEXT, keep INTEGER,
+                                     updated_by TEXT, updated_at TEXT);
+            INSERT INTO file_notes VALUES ('Device1/a.mp4', 'Иван', 1, 'admin', 'x');
+        """)
+        with mock.patch.object(gui_mod, "_get_exit_password", return_value=None), \
+             mock.patch.object(gui_mod.threading, "Thread") as thread:
+            with gui_mod.usb_monitor.operation_guard(exclusive=True):
+                app._prepare_web()
+                app._start_web()
+                thread.assert_not_called()
+                self.assertFalse(app._web_db_ready)
+                _, retry = app.root.after.call_args.args
+            retry()
+            self.assertTrue(app._web_db_ready)
+            self.assertEqual([user.login for user in app._web_users.values()], ["ivan"])
+            self.assertEqual(gui_mod.usb_monitor.kept_archive_keys(),
+                             {gui_mod.usb_monitor._archive_key("Device1/a.mp4")})
+            thread.return_value.start.assert_called_once()
+
+    def test_failed_migration_does_not_start_server(self):
+        self.app._web_db_ready = False
+        with mock.patch.object(db, "migrate", side_effect=gui_mod.sqlite3.OperationalError("db unavailable")), \
+             mock.patch.object(gui_mod.threading, "Thread") as thread:
+            self.app._prepare_web()
+            self.app._start_web()
+            thread.assert_not_called()
+        self.assertIn("db unavailable", self.app._web_status.set.call_args.args[0])
 
     def test_manual_person_change_breaks_only_the_old_assignment(self):
         self.add_device(25)
