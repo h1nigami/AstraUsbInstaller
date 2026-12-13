@@ -10,6 +10,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -177,11 +178,50 @@ class ServerTest(WebDb):
         self.assertEqual(self.admin.get("/api/bays")[0].status, 401)
 
     def test_port_change_closes_keepalive_but_preserves_login(self):
+        self.panel._https.request_timeout = 5
         conn = self._persistent()
+        started = time.monotonic()
         self.panel.restart(0, self.cert, self.key)
+        self.assertLess(time.monotonic() - started, 3, "Смена порта ждала таймаут чтения")
         self._assert_closed(conn)
         self.admin.port = self.panel.port
         self.assertEqual(self.admin.get("/api/bays")[0].status, 200)
+
+    def test_stop_waits_for_running_api_before_reset(self):
+        from web import server
+        entered, resume, stopped = threading.Event(), threading.Event(), threading.Event()
+
+        def pending(panel, handler, conn, user, data):
+            entered.set()
+            resume.wait(5)
+            conn.execute("UPDATE devices SET name = 'finished' WHERE id = 1")
+            conn.commit()
+            return {}
+
+        def request():
+            try:
+                self.admin.post("/api/devices/rename", {})
+            except (ConnectionError, ssl.SSLError, http.client.RemoteDisconnected):
+                pass
+
+        def stop():
+            self.panel.stop()
+            stopped.set()
+
+        with mock.patch.dict(server.POST, {"/api/devices/rename": pending}):
+            caller = threading.Thread(target=request)
+            caller.start()
+            self.assertTrue(entered.wait(3))
+            closer = threading.Thread(target=stop)
+            closer.start()
+            try:
+                self.assertFalse(stopped.wait(0.4))
+            finally:
+                resume.set()
+                caller.join(5)
+                closer.join(5)
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(self.conn.execute("SELECT name FROM devices WHERE id = 1").fetchone()[0], "finished")
 
     def test_unfinished_handshake_cannot_hold_panel_open(self):
         raw = socket.create_connection(("127.0.0.1", self.panel.port), timeout=2)

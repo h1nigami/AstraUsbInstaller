@@ -15,6 +15,7 @@ import ssl
 import threading
 import traceback
 import urllib.parse
+from contextlib import contextmanager
 from dataclasses import asdict
 
 import usb_monitor
@@ -270,6 +271,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return url.path, dict(urllib.parse.parse_qsl(url.query))
 
     def _session(self):
+        if self.server.stopping.is_set():
+            raise _Unauthorized()
         self.token = ""
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
@@ -278,8 +281,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.panel.sessions.user(self.token) if self.token else None
 
     def _call(self, func, path, data):
-        if self.server.stopping.is_set():
-            raise _Unauthorized()
         user = self._session()
         if path not in NO_SESSION:
             if user is None:
@@ -299,7 +300,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(404, {"error": "Не найдено"})
         try:
             data = data_reader(query)
-            self._json(200, self._call(func, path, data))
+            with self.server.api_call():
+                result = self._call(func, path, data)
+            if not self.server.stopping.is_set():
+                self._json(200, result)
         except _Unauthorized:
             self._json(401, {"error": "Войдите заново"})
         except Denied as error:
@@ -456,18 +460,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class _PanelServer(http.server.ThreadingHTTPServer):
-    # server_close дожидается обработчиков до сброса базы или смены порта.
-    daemon_threads = False
+    daemon_threads = True
     allow_reuse_address = os.name != "nt"
 
     def server_activate(self):
         self.stopping = threading.Event()
         self._connections = set()
-        self._connections_lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._calls = 0
         super().server_activate()
 
+    @contextmanager
+    def api_call(self):
+        with self._condition:
+            if self.stopping.is_set():
+                raise _Unauthorized()
+            self._calls += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._calls -= 1
+                self._condition.notify_all()
+
     def finish_request(self, request, client_address):
-        with self._connections_lock:
+        with self._condition:
             if self.stopping.is_set():
                 return
             self._connections.add(request)
@@ -476,17 +493,20 @@ class _PanelServer(http.server.ThreadingHTTPServer):
                 request.do_handshake()
             super().finish_request(request, client_address)
         finally:
-            with self._connections_lock:
+            with self._condition:
                 self._connections.discard(request)
 
     def shutdown(self):
         self.stopping.set()
-        with self._connections_lock:
+        with self._condition:
             for connection in self._connections:
                 try:
                     connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass  # Клиент уже отключился.
+            # На Windows поток чтения может ждать таймаута даже после shutdown.
+            # Перед сбросом базы достаточно завершить принятые операции API.
+            self._condition.wait_for(lambda: self._calls == 0)
         super().shutdown()
 
 
