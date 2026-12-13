@@ -21,6 +21,7 @@ export function mount(view, ctx) {
   const selbar = el("div", { class: "selbar" }, count, el("span", { class: "sp" }));
   const selected = new Set();
   let rows = [];
+  let archiveId, searchId = 0;
 
   const form = el("form", { class: "card filters", onsubmit: (e) => { e.preventDefault(); search(); } },
     el("label", { class: "grow" }, "Поиск", f.text),
@@ -40,7 +41,7 @@ export function mount(view, ctx) {
   ].filter(Boolean);
   selbar.append(...buttons);
 
-  guard(api.get("/api/devices")).then((data) => {
+  guard(api.get("/api/archive/filters")).then((data) => {
     if (!data) return;
     for (const d of data.devices) {
       f.device.append(el("option", { value: d.id }, `№ ${d.id}${d.person ? `, ${d.person}` : d.name ? `, ${d.name}` : ""}`));
@@ -59,11 +60,15 @@ export function mount(view, ctx) {
   }
 
   async function search() {
+    const request = ++searchId;
+    selected.clear();
+    selbar.classList.toggle("on", false);
     list.replaceChildren(el("div", { class: "empty" }, "Ищем…"));
     const data = await guard(api.get("/api/search", { ...filters(), date_from: f.from.value, date_to: f.to.value }));
+    if (request !== searchId) return;
     if (!data) { list.replaceChildren(el("div", { class: "empty" }, "Поиск не удался")); return; }
     rows = data.files;
-    selected.clear();
+    archiveId = data.archive_id;
     render(data.limit);
   }
 
@@ -79,7 +84,7 @@ export function mount(view, ctx) {
         r.ext === ".mp4" || r.ext === ".webm" ? "▶ Смотреть" : "Открыть фото");
     }
     if (!ctx.can("download")) return el("span", { class: "muted" }, "—");
-    return el("a", { class: "act dl", href: api.fileUrl(r.key, true), onclick: (e) => e.stopPropagation() }, "Скачать");
+    return el("a", { class: "act dl", href: api.fileUrl(r.key, archiveId, true), onclick: (e) => e.stopPropagation() }, "Скачать");
   }
 
   function render(limit) {
@@ -108,11 +113,11 @@ export function mount(view, ctx) {
     selbar.classList.toggle("on", selected.size > 0);
   }
 
-  function keys() { return [...selected]; }
+  function selection() { return { keys: [...selected], archive_id: archiveId }; }
 
   async function downloadZip() {
     toast("Собираем архив…");
-    const blob = await guard(api.postBlob("/api/zip", { keys: keys() }));
+    const blob = await guard(api.postBlob("/api/zip", selection()));
     if (!blob) return;
     const url = URL.createObjectURL(blob);
     el("a", { href: url, download: `bestcam-${isoDay(new Date())}.zip` }).click();
@@ -120,43 +125,58 @@ export function mount(view, ctx) {
   }
 
   async function comment() {
-    const first = rows.find((r) => r.key === keys()[0]);
+    const batch = selection();
+    const first = rows.find((r) => r.key === batch.keys[0]);
     const text = el("textarea", { rows: 4, maxLength: 500, value: first?.comment || "" });
-    const ok = await modal(`Комментарий к файлам: ${selected.size}`, field("Текст (пусто — убрать)", text), [
+    let saved;
+    const ok = await modal(`Комментарий к файлам: ${batch.keys.length}`, field("Оставьте поле пустым, чтобы убрать комментарий", text), [
       { label: "Отмена", kind: "ghost" },
-      { label: "Сохранить", action: () => api.post("/api/notes/comment", { keys: keys(), text: text.value }) }]);
-    if (!ok) return;
-    rows.forEach((r) => { if (selected.has(r.key)) r.comment = text.value.trim(); });
+      { label: "Сохранить", action: () => {
+        saved = text.value.trim();
+        return api.post("/api/notes/comment", { ...batch, text: saved });
+      } }]);
+    if (!ok || archiveId !== batch.archive_id) return;
+    rows.forEach((r) => { if (batch.keys.includes(r.key)) r.comment = saved; });
     toast("Комментарий сохранён");
     render();
   }
 
   async function keep(value) {
-    if (await guard(api.post("/api/notes/keep", { keys: keys(), keep: value })) === undefined) return;
-    rows.forEach((r) => { if (selected.has(r.key)) { r.fresh = value && !r.keep; r.keep = value; } });
-    toast(value ? `Отмечено «не стирать»: ${selected.size}` : `Отметка снята: ${selected.size}`);
+    const batch = selection();
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      if (await guard(api.post("/api/notes/keep", { ...batch, keep: value })) === undefined) return;
+    } finally {
+      buttons.forEach(b => { b.disabled = false; });
+    }
+    if (archiveId !== batch.archive_id) return;
+    const marked = new Set(batch.keys);
+    rows.forEach((r) => { if (marked.has(r.key)) { r.fresh = value && !r.keep; r.keep = value; } });
+    toast(value ? `Отмечено «не стирать»: ${marked.size}` : `Отметка снята: ${marked.size}`);
     render();
   }
 
   async function remove() {
+    const batch = selection();
     const kept = rows.filter((r) => selected.has(r.key) && r.keep).length;
     const ok = await confirmDialog("Стереть записи?",
-      `Будет стёрто файлов: ${selected.size - kept}. ${kept ? `С отметкой «не стирать» останутся: ${kept}. ` : ""}Восстановить их будет нельзя.`,
+      `Будет стёрто файлов: ${batch.keys.length - kept}. ${kept ? `С отметкой «не стирать» останутся: ${kept}. ` : ""}Восстановить их будет нельзя.`,
       "Стереть", true);
     if (!ok) return;
-    const res = await guard(api.post("/api/delete", { keys: keys() }));
-    if (!res) return;
+    const res = await guard(api.post("/api/delete", batch));
+    if (!res || archiveId !== batch.archive_id) return;
     toast(`Стёрто: ${res.deleted}${res.kept ? `, пропущено с отметкой: ${res.kept}` : ""}${res.missing ? `, уже не было: ${res.missing}` : ""}${res.failed ? `, не удалось стереть: ${res.failed}` : ""}`);
     search();
   }
 
   function viewer(r) {
+    const id = archiveId;
     const media = r.ext === ".mp4" || r.ext === ".webm"
-      ? el("video", { src: api.fileUrl(r.key), controls: true, autoplay: true, preload: "metadata" })
-      : el("img", { src: api.fileUrl(r.key), alt: r.filename });
+      ? el("video", { src: api.fileUrl(r.key, id), controls: true, autoplay: true, preload: "metadata" })
+      : el("img", { src: api.fileUrl(r.key, id), alt: r.filename });
     const info = el("p", { class: "muted" }, `№ ${r.device_id}${r.person ? `, ${r.person}` : ""}, ${fmtDate(r.mtime)}, ${fmtSize(r.size)}`);
     const buttons = [{ label: "Закрыть", kind: "ghost" }];
-    if (ctx.can("download")) buttons.unshift({ label: "Скачать", action: () => { location.href = api.fileUrl(r.key, true); return false; } });
+    if (ctx.can("download")) buttons.unshift({ label: "Скачать", action: () => { location.href = api.fileUrl(r.key, id, true); return false; } });
     modal(r.filename, el("div", { class: "viewer" }, media, info, r.comment && el("p", {}, `«${r.comment}»`)), buttons, true)
       .then(() => { if (media.pause) media.pause(); media.removeAttribute("src"); });
   }

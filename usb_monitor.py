@@ -3,6 +3,7 @@ import shutil
 import time
 import subprocess
 import errno
+import hashlib
 import json
 import platform
 import re
@@ -12,7 +13,7 @@ import threading
 import stat
 import tempfile
 import traceback
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -609,14 +610,23 @@ def operation_guard(exclusive=False):
                 _operation_readers -= 1
 
 
+def archive_token(directory, cfg=None):
+    """Сопоставить выбор в панели с открытым каталогом, не передавая клиенту путь и UUID."""
+    info = os.stat(directory)
+    identity = f"{info.st_dev}:{info.st_ino}:{archive_note_id(cfg)}"
+    return hashlib.sha256(os.fsencode(identity)).hexdigest()
+
+
 @contextmanager
-def _maintenance_archive(path):
+def _maintenance_archive(path, expected_archive=None):
     with _archive_directory(path) as directory:
         cfg = _load_config()
         marker = os.path.join(directory, DEST_MARKER_FILE)
         if (cfg.get("_config_unreadable") or not _dest_identity_matches(directory, cfg)
                 or not stat.S_ISREG(os.stat(marker, follow_symlinks=False).st_mode)):
             raise OSError("Не удалось подтвердить диск архива")
+        if expected_archive is not None and archive_token(directory, cfg) != expected_archive:
+            raise OSError("Архив изменился. Обновите страницу и повторите выбор")
         yield directory
 
 
@@ -630,7 +640,7 @@ def _device_archive_paths(directory, device_id=None):
 
 
 def factory_reset(db_path=None, dest_base=None, config_path=None):
-    """Удалить только папки DeviceN и историю после проверки диска архива."""
+    """Сбросить архив, пользователей и настройки. Сохранить журнал действий."""
     with operation_guard(exclusive=True):
         if is_copying():
             raise OSError("Сброс невозможен: идёт сканирование или копирование")
@@ -655,15 +665,14 @@ def factory_reset(db_path=None, dest_base=None, config_path=None):
                 if "backups" in tables:
                     backups = conn.execute("SELECT COUNT(*) FROM backups").fetchone()[0]
                     conn.execute("DELETE FROM backups")
+                for table in ("web_users", "employees", "file_notes"):
+                    if table in tables:
+                        conn.execute(f"DELETE FROM {table}")
                 conn.commit()
             finally:
                 conn.close()
-        if config_path is not None:
-            with _config_lock:
-                try:
-                    os.remove(config_path)
-                except FileNotFoundError:
-                    pass
+        if config_path is not None and not _save_config({"web_enabled": False}, path=config_path):
+            raise OSError("Не удалось сбросить настройки станции")
         with _device_id_lock:
             _connected_device_ids.clear()
         return {"devices": devices, "backups": backups, "entries": entries}
@@ -829,13 +838,34 @@ def remember_configured_dest(dest_base, update_path=False):
     """Persist destination metadata once the real filesystem is reachable."""
     if not _archive_path_allowed(dest_base):
         return False
-    if not update_path and not _dest_identity_matches(dest_base, _load_config()):
-        return False
     info = describe_dest_path(dest_base)
     updates = {key: info[key] for key in _DEST_CFG_KEYS if key in info}
     if update_path:
         updates["backup_dest"] = dest_base
-    return update_config(updates, remove_keys=_DEST_CFG_KEYS)
+        return update_config(updates, remove_keys=_DEST_CFG_KEYS)
+    with _reclaim_lock, _config_lock:
+        cfg = _load_config()
+        if cfg.get("_config_unreadable") or not _dest_identity_matches(dest_base, cfg):
+            return False
+        # При временной ошибке опроса диска не теряем его известный UUID.
+        if any(cfg.get(key) and cfg[key] != updates.get(key) for key in _DEST_CFG_KEYS):
+            return False
+        old = archive_note_id(cfg)
+        new = archive_note_id({**cfg, **updates})
+        if old != new and os.path.isfile(DB_PATH):
+            # UUID мог стать известен впервые после обновления станции.
+            try:
+                with closing(_connect()) as conn, conn:
+                    if any(row[1] == "archive_id" for row in conn.execute("PRAGMA table_info(file_notes)")):
+                        conn.execute("UPDATE file_notes SET archive_id = ? WHERE archive_id = ?", (new, old))
+                        if not update_config(updates):
+                            conn.rollback()
+                            return False
+                        return True
+            except sqlite3.Error as error:
+                print(f"Не удалось привязать отметки к диску архива: {error}", flush=True)
+                return False
+        return update_config(updates)
 
 
 def _dest_device_matches(src, cfg, *, unknown_identity_matches=False):
@@ -1087,7 +1117,7 @@ def _delete_source_videos(src_root, allowed=None):
     return deleted
 
 
-def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None):
+def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None, *, expected_archive=None):
     """Очистить видео в DeviceN, удерживая проверенный диск и exclusive-блокировку."""
     if device_id is not None:
         device_id = _positive_id(str(device_id))
@@ -1099,7 +1129,8 @@ def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None
               if older_than_days is not None else float("inf"))
     deleted = freed = 0
     with operation_guard(exclusive=True):
-        with _maintenance_archive(dest_base or get_dest_base()) as directory:
+        dest = dest_base or get_dest_base()
+        with _maintenance_archive(dest, expected_archive) as directory, _removed_notes() as removed:
             archive_device = os.stat(directory).st_dev
             kept = kept_archive_keys()
             for path in _device_archive_paths(directory, device_id):
@@ -1110,12 +1141,14 @@ def cleanup_old_backup_videos(dest_base=None, older_than_days=30, device_id=None
                         for name in files:
                             if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
                                 continue
-                            if _archive_key(os.path.relpath(os.path.join(root, name), directory)) in kept:
+                            key = _archive_key(os.path.relpath(os.path.join(root, name), directory))
+                            if key in kept:
                                 continue
                             fp = os.path.join(opened, name)
                             info = os.stat(fp, follow_symlinks=False)
                             if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
                                 os.remove(fp)
+                                removed.append(key)
                                 deleted += 1
                                 freed += info.st_size
     if deleted:
@@ -1968,6 +2001,44 @@ _reclaim_lock = threading.Lock()
 _cyclic_protected = {}
 
 
+def archive_note_id(cfg=None):
+    """Различать папки архивов на разных дисках, в том числе после перемонтирования."""
+    if cfg is None:
+        cfg = _load_config()
+    if cfg.get("_config_unreadable"):
+        raise sqlite3.OperationalError("Не удалось определить архив по настройкам станции")
+    for field in (_DEST_CFG_UUID, _DEST_CFG_SERIAL):
+        if cfg.get(field):
+            return json.dumps([field, cfg[field], cfg.get(_DEST_CFG_RELPATH, "")])
+    return os.path.normcase(os.path.abspath(cfg.get("backup_dest") or DEST_BASE))
+
+
+def _notes_scope(conn):
+    # В режиме без GUI возможна база до первой миграции веб-панели.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(file_notes)")}
+    if "archive_id" in columns:
+        return " AND archive_id = ?", (archive_note_id(),)
+    return "", ()
+
+
+@contextmanager
+def _removed_notes():
+    """Даже при частичной очистке убираем заметки только действительно удалённых файлов."""
+    removed = []
+    try:
+        yield removed
+    finally:
+        if removed:
+            try:
+                with closing(_connect()) as conn, conn:
+                    clause, params = _notes_scope(conn)
+                    conn.executemany("DELETE FROM file_notes WHERE path = ?" + clause,
+                                     ((key, *params) for key in removed))
+            except sqlite3.Error as error:
+                if "no such table" not in str(error):
+                    raise OSError(f"Не удалось удалить заметки записей: {error}") from error
+
+
 def kept_archive_keys(db_path=None):
     """Ключи файлов с отметкой «не стирать» из веб-панели; без таблицы — пусто.
 
@@ -1975,11 +2046,10 @@ def kept_archive_keys(db_path=None):
     вызывающие уже считают OSError поводом ничего не удалять.
     """
     try:
-        conn = _connect(db_path)
-        try:
-            return {_archive_key(row[0]) for row in conn.execute("SELECT path FROM file_notes WHERE keep = 1")}
-        finally:
-            conn.close()
+        with closing(_connect(db_path)) as conn:
+            clause, params = _notes_scope(conn)
+            return {_archive_key(row[0].replace("\\", "/")) for row in conn.execute(
+                "SELECT path FROM file_notes WHERE keep = 1" + clause, params)}
     except sqlite3.Error as error:
         if "no such table" in str(error):
             return set()
@@ -2022,7 +2092,7 @@ def reclaim_space(archive_root, need):
     try:
         if shutil.disk_usage(archive_root).free >= need:
             return True
-        with _reclaim_lock:
+        with _reclaim_lock, _removed_notes() as removed_keys:
             free = shutil.disk_usage(archive_root).free
             if free >= need:
                 return True
@@ -2045,10 +2115,10 @@ def reclaim_space(archive_root, need):
                         key = _archive_key(os.path.relpath(fp, archive_root))
                         if (stat.S_ISREG(info.st_mode) and info.st_dev == archive_device
                                 and key not in _cyclic_protected and key not in kept):
-                            candidates.append((info.st_mtime, fp, info.st_size))
+                            candidates.append((info.st_mtime, fp, info.st_size, key))
             candidates.sort()
             freed = removed = 0
-            for _mtime, fp, size in candidates:
+            for _mtime, fp, size, key in candidates:
                 if _stop_requested():
                     break
                 try:
@@ -2056,6 +2126,7 @@ def reclaim_space(archive_root, need):
                 except OSError as error:
                     print(f"  Не удалось удалить старое видео {fp}: {error}", flush=True)
                     continue
+                removed_keys.append(key)
                 removed += 1
                 freed += size
                 # Считаем и по размеру удалённого: btrfs и снимки показывают
@@ -2100,22 +2171,24 @@ def _same_timestamped_copy(dest_dir, file_name, src_stat):
     return None
 
 
-def _copy_files(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None, protected=None):
-    """``protected`` — множество путей сеанса для циклической записи; None — она выключена."""
+def _copy_files(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None, protected=None, cyclic=True):
+    """Защищаем пути активного сеанса даже при отключённом вытеснении."""
     # Корень архива берём до открытия: на Linux _archive_directory отдаёт
     # /proc/self/fd/N, и его родитель — уже procfs, а не диск архива.
     archive_root, device_dir = os.path.split(os.path.abspath(dest_root))
-    if protected is not None:
+    cyclic = cyclic and protected is not None
+    if cyclic:
         # Место под новые папки: mkdir на заполненном диске падает раньше файлов.
         reclaim_space(archive_root, CYCLIC_RESERVE_BYTES)
     with _archive_directory(dest_root, create=True) as directory:
         return _copy_files_open(src_root, directory, timestamp, progress_label,
                                 total_files, total_bytes, progress_obj, task_id,
                                 start_time, emit_fn,
-                                cyclic=None if protected is None else (archive_root, device_dir, protected))
+                                archive_root=archive_root if cyclic else None,
+                                device_dir=device_dir, protected=protected)
 
 
-def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None, cyclic=None):
+def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=None, *, archive_root=None, device_dir=None, protected=None):
     copied_files = 0
     copied_bytes = 0
     # Обработано: скопировано плюс уже лежало в архиве. По ним идёт прогресс,
@@ -2129,8 +2202,7 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
     # Отказов чтения подряд: сброшенный шиной носитель валит их пачкой.
     lost_in_row = 0
     last_emit_t = 0.0
-    if cyclic:
-        archive_root, device_dir, protected = cyclic
+    cyclic = archive_root is not None
 
     def report(file_name, size, copied=True):
         nonlocal last_emit_t
@@ -2163,7 +2235,7 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                     src_file = os.path.join(root, file_name)
                     dst_file = os.path.join(dest_dir, file_name)
                     try:
-                        if cyclic:
+                        if protected is not None:
                             # Защита до проверки: иначе соседнее гнездо успеет
                             # вытеснить файл, который мы засчитаем сохранённым.
                             _protect(protected, os.path.join(device_dir, rel_path, file_name))
@@ -2176,9 +2248,12 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                             same = (file_name if src_stat.st_size == dst_stat.st_size
                                     and abs(src_stat.st_mtime - dst_stat.st_mtime) < 1
                                     else _same_timestamped_copy(dest_dir, file_name, src_stat))
+                            if same and same != file_name and protected is not None:
+                                _protect(protected, os.path.join(device_dir, rel_path, same))
+                                # Сосед мог вытеснить найденную версию до взятия блокировки.
+                                if not os.path.isfile(os.path.join(dest_dir, same)):
+                                    same = None
                             if same:
-                                if cyclic:
-                                    _protect(protected, os.path.join(device_dir, rel_path, same))
                                 backed_up.add(src_file)  # identical copy already exists
                                 done_files += 1
                                 done_bytes += src_stat.st_size
@@ -2187,8 +2262,9 @@ def _copy_files_open(src_root, dest_root, timestamp, progress_label, total_files
                             base, ext = os.path.splitext(file_name)
                             dst_file = os.path.join(dest_dir, f"{base}_{timestamp}{ext}")
                         file_size = os.path.getsize(src_file)
-                        if cyclic:
+                        if protected is not None:
                             _protect(protected, os.path.join(device_dir, rel_path, os.path.basename(dst_file)))
+                        if cyclic:
                             _ensure_room(archive_root, file_size)
                         try:
                             _copy_archive_file(src_file, dst_file)
@@ -2265,9 +2341,9 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
     # отметка «ждём возврата»: к концу работы имя устройства могло уже
     # исчезнуть или смениться, и спрашивать метку по имени поздно.
     fs_uuid = None
-    # Пути архива этого сеанса, закрытые от циклической записи до конца
-    # удаления исходников; None — режим выключен.
-    protected = set() if _cyclic_enabled() else None
+    # Соседнее гнездо может начать циклическую запись уже после старта сеанса.
+    protected = set()
+    cyclic = _cyclic_enabled()
     try:
         if progress_queue is not None:
             progress_queue.put_nowait((f"identity:{devname}", "", "identifying", 0, 0,
@@ -2418,7 +2494,7 @@ def _copy_task(drive_path, mountpoint, devname, progress_obj, task_id, should_un
                         copied_files, copied_bytes, backed_up, failed = _copy_files(
                             mountpoint, os.path.join(directory, display_id), ts, friendly,
                             total_files, total_bytes, progress_obj, task_id, start_time, emit_fn=_emit,
-                            protected=protected)
+                            protected=protected, cyclic=cyclic)
                     break
                 except DeviceLost as lost:
                     attempt += 1
@@ -2681,7 +2757,7 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
         known = get_removable_drives()
 
     _update_connected_devices(known)
-    if _safe_removal:
+    if _safe_removal or _offline_hold:
         known = {} if is_linux else set()
     # Метка файловой системы принятых карт. По ней после сбоя шины отличаем
     # вернувшуюся карту от новой, вставленной под тем же именем устройства.

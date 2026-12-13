@@ -24,12 +24,13 @@ export function mount(view, ctx) {
       !user && field("Начальный пароль (не короче 8 символов, при входе потребуется сменить)", password),
       el("h3", {}, "Права"), el("div", { class: "perms" }, boxes),
       user && el("label", { class: "check" }, active, "Учётная запись активна"));
-    const value = () => ({ id: user?.id ?? null, login: login.value.trim(), full_name: name.value.trim(), password: password.value,
+    const value = () => ({ id: user?.id ?? null, expected: user, login: login.value.trim(), full_name: name.value.trim(), password: password.value,
       active: active.checked, permissions: boxes.map((b) => b.firstChild).filter((b) => b.checked).map((b) => b.value) });
     const ok = await modal(user ? `Пользователь ${user.login}` : "Новый пользователь", body, [
       { label: "Отмена", kind: "ghost" },
       { label: "Сохранить", action: () => api.post("/api/users", value()) }]);
-    if (ok) { toast("Сохранено"); load(); }
+    if (ok) toast("Сохранено");
+    if (ok || user) load();
   }
 
   async function reset(user) {

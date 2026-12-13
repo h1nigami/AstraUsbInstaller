@@ -48,6 +48,11 @@ class ArchiveTest(WebDb):
         _touch(os.path.join(self.root, "Device1", "sub", "b.jpg"), datetime(2026, 12, 10, 9, 0))
         _touch(os.path.join(self.root, "Device1", "c.avi"), datetime(2026, 12, 12, 9, 0))
         _touch(os.path.join(self.root, "Device2", "d.mp4"), datetime(2026, 12, 10, 10, 0))
+        allowed = mock.patch.object(um, "_require_archive_device")
+        allowed.start()
+        self.addCleanup(allowed.stop)
+        self.assertTrue(um.ensure_dest_marker(self.root))
+        um.update_config({"backup_dest": self.root})
 
     def keys(self, results):
         return sorted(r["key"] for r in results)

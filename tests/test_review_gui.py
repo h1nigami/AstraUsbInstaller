@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -53,6 +54,9 @@ class ReviewGuiTest(unittest.TestCase):
                 app = gui.App.__new__(gui.App)
                 app.root = mock.Mock()
                 app.workers_data = {}
+                app._web = mock.Mock()
+                app._web_lifecycle = threading.Lock()
+                app._reset_in_progress = False
                 app._reset_status_var = mock.Mock()
                 app._finish_factory_reset = mock.Mock()
                 with mock.patch.object(gui.messagebox, 'askyesno', return_value=True), mock.patch.object(gui, 'factory_reset', side_effect=error), mock.patch.object(gui.threading, 'Thread') as thread:

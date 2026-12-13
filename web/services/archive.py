@@ -1,9 +1,11 @@
 """Архив для панели: поиск, проверка путей из запросов, отметки, стирание, zip."""
 
+import heapq
 import os
 import stat
 import zipfile
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -37,8 +39,13 @@ def _bound(value, end):
 
 def _devices(conn):
     rows = conn.execute("""SELECT d.id, d.name, d.person, COALESCE(e.department, '')
-                           FROM devices d LEFT JOIN employees e ON e.id = d.employee_id""")
+                           FROM devices d LEFT JOIN employees e ON e.id = d.employee_id ORDER BY d.id""")
     return {row[0]: row for row in rows}
+
+
+def filter_options(conn, actor):
+    auth.require(actor, "view")
+    return _devices(conn).values()
 
 
 def _matches(conn, root, q, cancelled):
@@ -84,20 +91,18 @@ def _matches(conn, root, q, cancelled):
                        "device": label, "person": person, "playable": ext in PLAYABLE}
 
 
-def day_counts(conn, actor, root, q):
+def day_counts(conn, actor, root, q, cancelled=lambda: False):
     """Сколько файлов под фильтрами записано в каждый день: {"ГГГГ-ММ-ДД": N}."""
     auth.require(actor, "view")
-    return dict(Counter(r["mtime"][:10] for r in _matches(conn, root, q, lambda: False)))
+    return dict(Counter(r["mtime"][:10] for r in _matches(conn, root, q, cancelled)))
 
 
 def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
     """Файлы текущего архива по фильтрам, новые сверху, не больше ``limit``."""
     auth.require(actor, "view")
-    found = list(_matches(conn, root, q, cancelled))
+    found = heapq.nlargest(limit, _matches(conn, root, q, cancelled), key=lambda r: r["mtime"])
     if cancelled():
         return []
-    found.sort(key=lambda r: r["mtime"], reverse=True)
-    found = found[:limit]
     notes = file_notes.get_many(conn, [r["key"] for r in found])
     for r in found:
         note = notes.get(_archive_key(r["key"]))
@@ -107,7 +112,7 @@ def search_files(conn, actor, root, q, limit=500, cancelled=lambda: False):
 
 def resolve(root, key):
     """Абсолютный путь файла ``DeviceN/...`` внутри архива или FileNotFoundError."""
-    parts = key.replace("\\", "/").split("/") if isinstance(key, str) else []
+    parts = key.split("/") if isinstance(key, str) and "\\" not in key else []
     if (len(parts) < 2 or any(p in ("", ".", "..") for p in parts)
             or not parts[0].startswith("Device") or _positive_id(parts[0][6:]) is None):
         raise FileNotFoundError(key)
@@ -128,11 +133,13 @@ def resolve(root, key):
     if not real.startswith(base + os.sep):
         raise FileNotFoundError(key)
     try:
-        if not stat.S_ISREG(os.stat(real, follow_symlinks=False).st_mode):
+        info = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != os.stat(root).st_dev:
             raise FileNotFoundError(key)
     except OSError:
         raise FileNotFoundError(key) from None
-    return real
+    # При удалении root удерживает монтирование через /proc/self/fd/N.
+    return os.path.abspath(path)
 
 
 def _checked(root, keys):
@@ -150,41 +157,54 @@ def _summary(keys):
     return ", ".join(keys[:20]) + (f" и ещё {len(keys) - 20}" if len(keys) > 20 else "")
 
 
-def set_comment(conn, actor, ip, root, keys, text):
+@contextmanager
+def _mutation(root, expected_archive, *, exclusive=False):
+    """Копирование и обслуживание берут блокировки в этом же порядке."""
+    try:
+        with usb_monitor.operation_guard(exclusive=exclusive), usb_monitor._reclaim_lock:
+            with usb_monitor._maintenance_archive(root, expected_archive) as directory:
+                if not os.path.samefile(directory, usb_monitor.get_dest_base()):
+                    raise Invalid("Папка архива изменилась. Повторите поиск")
+                yield directory
+    except OSError as error:
+        if error.filename:
+            raise Invalid("Архив недоступен. Проверьте подключение диска") from None
+        raise Invalid(str(error)) from None
+
+
+def set_comment(conn, actor, ip, root, keys, text, *, expected_archive=None):
     auth.require(actor, "comment")
     text = str(text or "").strip()
     if len(text) > MAX_COMMENT:
         raise Invalid(f"Комментарий длиннее {MAX_COMMENT} символов")
-    keys = _checked(root, keys)
-    file_notes.set_comment(conn, keys, text, actor.login)
+    with _mutation(root, expected_archive) as directory:
+        keys = _checked(directory, keys)
+        file_notes.set_comment(conn, keys, text, actor.login)
     audit.add(conn, actor.login, ip, "comment", _summary(keys), text)
 
 
-def set_keep(conn, actor, ip, root, keys, keep):
+def set_keep(conn, actor, ip, root, keys, keep, *, expected_archive=None):
     auth.require(actor, "keep")
-    keys = _checked(root, keys)
-    file_notes.set_keep(conn, keys, bool(keep), actor.login)
+    with _mutation(root, expected_archive) as directory:
+        keys = _checked(directory, keys)
+        file_notes.set_keep(conn, keys, bool(keep), actor.login)
     audit.add(conn, actor.login, ip, "keep" if keep else "unkeep", _summary(keys))
 
 
-def delete(conn, actor, ip, root, keys):
-    """Стереть файлы; отмеченные «не стирать» и файлы идущих сеансов пропускаются."""
+def delete(conn, actor, ip, root, keys, *, expected_archive=None):
+    """Во время копирования удаление запрещено. Отмеченные файлы пропускаем."""
     auth.require(actor, "delete")
     if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
         raise Invalid("Не выбраны файлы")
     result, removed = {"deleted": 0, "kept": 0, "missing": 0, "failed": 0}, []
-    # Та же блокировка, что у циклической записи: проверка отметки и удаление — одно целое.
-    with usb_monitor._reclaim_lock:
-        try:
-            kept = usb_monitor.kept_archive_keys() | set(usb_monitor._cyclic_protected)
-        except OSError as error:
-            raise Invalid(str(error)) from None
+    with _mutation(root, expected_archive, exclusive=True) as directory:
+        kept = usb_monitor.kept_archive_keys() | set(usb_monitor._cyclic_protected)
         for key in keys:
             if _archive_key(key) in kept:
                 result["kept"] += 1
                 continue
             try:
-                os.remove(resolve(root, key))
+                os.remove(resolve(directory, key))
             except FileNotFoundError:
                 result["missing"] += 1
                 continue
@@ -194,8 +214,8 @@ def delete(conn, actor, ip, root, keys):
                 continue
             removed.append(key)
             result["deleted"] += 1
-    if removed:
-        file_notes.forget(conn, removed)
+        if removed:
+            file_notes.forget(conn, removed)
     audit.add(conn, actor.login, ip, "delete", _summary(removed),
               f"удалено {result['deleted']}, пропущено с отметкой {result['kept']}, "
               f"не найдено {result['missing']}, ошибка {result['failed']}")
@@ -205,4 +225,4 @@ def delete(conn, actor, ip, root, keys):
 def zip_stream(root, keys, out):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         for key in keys:
-            z.write(resolve(root, key), key.replace("\\", "/"))
+            z.write(resolve(root, key), key)

@@ -61,7 +61,12 @@ def _check_port_free(port):
 
 def current():
     cfg = usb_monitor._load_config()
-    return {key: cfg.get(key, default) for key, default in DEFAULTS.items()}
+    values = {key: cfg.get(key, default) for key, default in DEFAULTS.items()}
+    if cfg.get("_config_unreadable") or any(not _VALID[key](value) for key, value in values.items()
+                                            if key.startswith("web_")):
+        values["web_enabled"] = False
+        values["_config_unreadable"] = True
+    return values
 
 
 def read(actor):

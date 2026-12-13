@@ -22,7 +22,7 @@ const ICONS = {
 const SECTIONS = [
   { id: "bays", title: "Гнёзда", perm: "view", mod: bays, phone: true },
   { id: "archive", title: "Архив", perm: "view", mod: archive, phone: true },
-  { id: "devices", title: "Устройства", perm: "view", mod: devices },
+  { id: "devices", title: "Устройства", perm: "devices", mod: devices },
   { id: "staff", title: "Сотрудники", perm: "staff", mod: staff },
   { id: "log", title: "Журнал", perm: "journal", mod: log, phone: true },
   { id: "settings", title: "Настройки", perm: "settings", mod: settings },

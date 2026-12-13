@@ -20,7 +20,10 @@ async function call(method, path, body, asBlob) {
     unauthorized();
     throw new ApiError("Войдите заново", 401);
   }
-  if (resp.ok && asBlob) return resp.blob();
+  if (resp.ok && asBlob) {
+    try { return await resp.blob(); }
+    catch { throw new ApiError("Скачивание прервано. Обновите список файлов и повторите попытку.", 0); }
+  }
   const isJson = (resp.headers.get("content-type") || "").includes("json");
   const data = isJson ? await resp.json() : null;
   if (!resp.ok) throw new ApiError((data && data.error) || `Ошибка ${resp.status}`, resp.status);
@@ -34,5 +37,5 @@ export const get = (path, params) => {
 export const post = (path, body = {}) => call("POST", path, body);
 // ponytail: zip целиком собирается в памяти браузера; для архивов в десятки ГБ нужен GET с токеном.
 export const postBlob = (path, body) => call("POST", path, body, true);
-export const fileUrl = (key, download) =>
-  `/api/file?${new URLSearchParams({ key, ...(download ? { download: "1" } : {}) })}`;
+export const fileUrl = (key, archive_id, download) =>
+  `/api/file?${new URLSearchParams({ key, archive_id, ...(download ? { download: "1" } : {}) })}`;

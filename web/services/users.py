@@ -35,15 +35,19 @@ def create_user(conn, actor, ip, login, full_name, password, permissions):
     return user_id
 
 
-def update_user(conn, actor, ip, user_id, full_name, permissions, active):
+def update_user(conn, actor, ip, user_id, full_name, permissions, active, expected=None):
     auth.require(actor, "users")
     permissions = _permissions(permissions)
-    target = repo.get(conn, user_id)
-    if target is None:
-        raise Invalid("Пользователь не найден")
-    if target.id == actor.id and ("users" not in permissions or not active):
-        raise Invalid("Нельзя отключить себя или снять с себя право «Пользователи»")
-    repo.update(conn, user_id, full_name=str(full_name or ""), permissions=permissions, active=bool(active))
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        target = repo.get(conn, user_id)
+        if target is None:
+            raise Invalid("Пользователь не найден")
+        if expected is not None and target.public() != expected:
+            raise Invalid("Данные пользователя изменились. Откройте карточку заново")
+        if target.id == actor.id and ("users" not in permissions or not active):
+            raise Invalid("Нельзя отключить себя или снять с себя право «Пользователи»")
+        repo.update(conn, user_id, full_name=str(full_name or ""), permissions=permissions, active=bool(active))
     audit.add(conn, actor.login, ip, "user_update", target.login,
               f"{','.join(sorted(permissions))}; {'активен' if active else 'отключён'}")
 
@@ -64,5 +68,8 @@ def change_own_password(conn, actor, ip, old, new):
     auth.validate_password(new)
     if new == old:
         raise Invalid("Новый пароль должен отличаться от прежнего")
-    repo.set_password(conn, actor.id, auth.hash_password(new), False)
+    password_hash = auth.hash_password(new)
+    if not repo.set_password(conn, actor.id, password_hash, False, previous=actor.password_hash):
+        raise Invalid("Данные учётной записи изменились. Войдите заново")
     audit.add(conn, actor.login, ip, "password_change", actor.login)
+    return password_hash

@@ -10,12 +10,12 @@ def _fields(full_name, tab_no, department):
 
 
 def list_staff(conn, actor):
-    auth.require(actor, "view")
+    auth.require(actor, "staff")
     return repo.list_all(conn)
 
 
 def departments(conn, actor):
-    auth.require(actor, "view")
+    auth.require(actor, "staff")
     return repo.departments(conn)
 
 

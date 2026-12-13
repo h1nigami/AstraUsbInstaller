@@ -28,7 +28,7 @@ export function mount(view) {
   }
 
   async function load() {
-    const data = await guard(api.get("/api/devices"));
+    const data = await guard(api.get("/api/staff"));
     if (!data) return;
     datalist.replaceChildren(...data.departments.map((d) => el("option", { value: d })));
     body.replaceChildren(...(data.staff.length ? data.staff.map((e) => el("tr", {},

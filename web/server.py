@@ -10,10 +10,12 @@ import mimetypes
 import os
 import re
 import shutil
+import socket
 import ssl
 import threading
 import traceback
 import urllib.parse
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 
 import usb_monitor
@@ -40,9 +42,36 @@ class _Unauthorized(Exception):
     pass
 
 
-def _user_json(user):
-    return {"id": user.id, "login": user.login, "full_name": user.full_name,
-            "permissions": sorted(user.permissions), "active": user.active, "must_change": user.must_change}
+@contextmanager
+def _open_archive(panel, expected=None):
+    # Удерживаем открытый каталог на время поиска или передачи файла.
+    with ExitStack() as stack:
+        try:
+            directory = stack.enter_context(usb_monitor._maintenance_archive(panel.get_root(), expected))
+        except OSError:
+            raise Invalid("Архив недоступен или изменился. Обновите страницу и повторите выбор") from None
+        yield directory
+
+
+def _selected_archive(body):
+    # None разрешает локальную операцию без выбора в браузере. Старый клиент
+    # без идентификатора всегда получит отказ после проверки прав.
+    return body.get("archive_id") or ""
+
+
+@contextmanager
+def _search_archive(panel, user):
+    """Долгий поиск не блокирует смену диска. Устаревший результат отбрасываем."""
+    auth.require(user, "view")
+    with _open_archive(panel) as directory:
+        token = usb_monitor.archive_token(directory)
+        yield directory, token
+        try:
+            if token == usb_monitor.archive_token(panel.get_root()):
+                return
+        except OSError:
+            pass
+        raise Invalid("Архив изменился. Повторите поиск")
 
 
 def _int(value, name):
@@ -51,48 +80,81 @@ def _int(value, name):
     return value
 
 
+def _device_id(value):
+    # Старые клиенты отправляли числа. За пределами точности Number
+    # принимаем только десятичные строки, как в ответах API.
+    if type(value) is int and 0 < value < 2 ** 53:
+        return value
+    if isinstance(value, str):
+        number = usb_monitor._positive_id(value)
+        if number is not None:
+            return number
+    raise Invalid("Некорректный номер регистратора")
+
+
 # --- обработчики API: (panel, handler, conn, user, данные) -> объект JSON ---------
 
 def _me(p, h, conn, user, q):
-    return {"user": _user_json(user), "permissions": PERMISSIONS}
+    return {"user": user.public(), "permissions": PERMISSIONS}
 
 
 def _bays(p, h, conn, user, q):
     auth.require(user, "view")
     try:
-        usage = shutil.disk_usage(p.get_root())
-        disk = {"free": usage.free, "total": usage.total}
+        with usb_monitor._maintenance_archive(p.get_root()) as directory:
+            usage = shutil.disk_usage(directory)
+            disk = {"free": usage.free, "total": usage.total}
     except (OSError, TypeError):
         disk = None
     count = settings.current()["bay_count"]
     states = p.bays_source() or []
     persons = dict(conn.execute("SELECT id, person FROM devices"))  # ФИО сотрудника, закреплённого за регистратором
-    bays = [{**asdict(s), "person": persons.get(s.device_id) or s.person} for s in states]
+    bays = [{**asdict(s), "device_id": str(s.device_id) if s.device_id is not None else None,
+             "person": persons.get(s.device_id) or s.person} for s in states]
     return {"bays": bays, "count": max(count, len(states)), "disk": disk}
 
 
 def _query(q):
     device = q.get("device_id", "")
-    return archive.Query(text=q.get("text", ""), device_id=int(device) if device.isdigit() else None,
+    return archive.Query(text=q.get("text", ""), device_id=_device_id(device) if device else None,
                           person=q.get("person", ""), department=q.get("department", ""),
                           date_from=q.get("date_from", ""), date_to=q.get("date_to", ""),
                           kind=q.get("kind", ""), only_kept=q.get("only_kept") == "1")
 
 
 def _search(p, h, conn, user, q):
-    files = archive.search_files(conn, user, p.get_root(), _query(q))
+    with _search_archive(p, user) as (directory, archive_id):
+        files = archive.search_files(conn, user, directory, _query(q), cancelled=h.server.stopping.is_set)
     for f in files:
         del f["path"]
-    return {"files": files, "limit": 500}
+        f["device_id"] = str(f["device_id"])
+    return {"files": files, "limit": 500, "archive_id": archive_id}
 
 
 def _days(p, h, conn, user, q):
-    return {"days": archive.day_counts(conn, user, p.get_root(), _query(q))}
+    with _search_archive(p, user) as (directory, _):
+        return {"days": archive.day_counts(conn, user, directory, _query(q), cancelled=h.server.stopping.is_set)}
 
 
 def _devices(p, h, conn, user, q):
-    return {"devices": [asdict(d) for d in devices.list_devices(conn, user)],
-            "staff": [asdict(e) for e in staff.list_staff(conn, user)],
+    rows = devices.list_devices(conn, user)
+    try:
+        with _open_archive(p) as directory:
+            archive_id = usb_monitor.archive_token(directory)
+    except Invalid:
+        archive_id = None
+    return {"devices": [{**asdict(d), "id": str(d.id)} for d in rows],
+            "staff": devices.assignment_options(conn, user), "archive_id": archive_id}
+
+
+def _archive_filters(p, h, conn, user, q):
+    rows = archive.filter_options(conn, user)
+    return {"devices": [{"id": str(uid), "name": name, "person": person} for uid, name, person, _ in rows],
+            "departments": sorted({department for _, _, _, department in rows if department})}
+
+
+def _staff(p, h, conn, user, q):
+    return {"staff": [asdict(e) for e in staff.list_staff(conn, user)],
             "departments": staff.departments(conn, user)}
 
 
@@ -109,13 +171,13 @@ def _settings(p, h, conn, user, q):
 
 
 def _users(p, h, conn, user, q):
-    return {"users": [_user_json(u) for u in users.list_users(conn, user)]}
+    return {"users": [u.public() for u in users.list_users(conn, user)]}
 
 
 def _login(p, h, conn, user, b):
     token, logged = p.sessions.login(conn, str(b.get("login", "")), str(b.get("password", "")), h.ip)
     h.new_cookie = token
-    return {"user": _user_json(logged)}
+    return {"user": logged.public()}
 
 
 def _logout(p, h, conn, user, b):
@@ -125,38 +187,42 @@ def _logout(p, h, conn, user, b):
 
 
 def _password(p, h, conn, user, b):
-    users.change_own_password(conn, user, h.ip, b.get("old"), b.get("new"))
+    password_hash = users.change_own_password(conn, user, h.ip, b.get("old"), b.get("new"))
+    h.new_cookie = p.sessions.renew(h.token, password_hash)
     return {}
 
 
 def _comment(p, h, conn, user, b):
-    archive.set_comment(conn, user, h.ip, p.get_root(), b.get("keys"), b.get("text"))
+    archive.set_comment(conn, user, h.ip, p.get_root(), b.get("keys"), b.get("text"),
+                        expected_archive=_selected_archive(b))
     return {}
 
 
 def _keep(p, h, conn, user, b):
-    archive.set_keep(conn, user, h.ip, p.get_root(), b.get("keys"), bool(b.get("keep")))
+    archive.set_keep(conn, user, h.ip, p.get_root(), b.get("keys"), bool(b.get("keep")),
+                     expected_archive=_selected_archive(b))
     return {}
 
 
 def _delete(p, h, conn, user, b):
-    return archive.delete(conn, user, h.ip, p.get_root(), b.get("keys"))
+    return archive.delete(conn, user, h.ip, p.get_root(), b.get("keys"), expected_archive=_selected_archive(b))
 
 
 def _rename(p, h, conn, user, b):
-    devices.rename(conn, user, h.ip, _int(b.get("id"), "id"), b.get("name"))
+    devices.rename(conn, user, h.ip, _device_id(b.get("id")), b.get("name"))
     return {}
 
 
 def _assign(p, h, conn, user, b):
     employee = b.get("employee_id")
-    devices.assign(conn, user, h.ip, _int(b.get("id"), "id"),
+    devices.assign(conn, user, h.ip, _device_id(b.get("id")),
                    None if employee is None else _int(employee, "employee_id"))
     return {}
 
 
 def _clean(p, h, conn, user, b):
-    deleted, freed = devices.clean_videos(conn, user, h.ip, _int(b.get("id"), "id"))
+    deleted, freed = devices.clean_videos(conn, user, h.ip, _device_id(b.get("id")),
+                                         expected_archive=_selected_archive(b))
     return {"deleted": deleted, "freed": freed}
 
 
@@ -199,7 +265,7 @@ def _user_save(p, h, conn, user, b):
         return {"id": users.create_user(conn, user, h.ip, b.get("login"), b.get("full_name"),
                                         b.get("password"), perms)}
     users.update_user(conn, user, h.ip, _int(b.get("id"), "id"), b.get("full_name"), perms,
-                      bool(b.get("active", True)))
+                      bool(b.get("active", True)), expected=b.get("expected") or {})
     return {}
 
 
@@ -209,6 +275,7 @@ def _user_reset(p, h, conn, user, b):
 
 
 GET = {"/api/me": _me, "/api/bays": _bays, "/api/search": _search, "/api/days": _days, "/api/devices": _devices,
+       "/api/archive/filters": _archive_filters, "/api/staff": _staff,
        "/api/audit": _audit, "/api/settings": _settings, "/api/users": _users}
 POST = {"/api/login": _login, "/api/logout": _logout, "/api/password": _password,
         "/api/notes/comment": _comment, "/api/notes/keep": _keep, "/api/delete": _delete,
@@ -217,6 +284,21 @@ POST = {"/api/login": _login, "/api/logout": _logout, "/api/password": _password
         "/api/users": _user_save, "/api/users/reset": _user_reset}
 NO_SESSION = {"/api/login"}
 MUST_CHANGE_ALLOWED = {"/api/me", "/api/password", "/api/logout"}
+
+
+class _ChunkedWriter:
+    """HTTP/1.1 для ZIP неизвестного размера. Последний блок отправляем только при успехе."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, data):
+        if data:
+            self.stream.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self):
+        self.stream.flush()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -248,6 +330,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         cookie = getattr(self, "new_cookie", None)
         if cookie is not None:
+            self.new_cookie = None
             self.send_header("Set-Cookie", f"sid={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict"
                              + ("" if cookie else "; Max-Age=0"))
         self.end_headers()
@@ -264,6 +347,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return url.path, dict(urllib.parse.parse_qsl(url.query))
 
     def _session(self):
+        if self.server.stopping.is_set():
+            raise _Unauthorized()
         self.token = ""
         for part in self.headers.get("Cookie", "").split(";"):
             name, _, value = part.strip().partition("=")
@@ -291,7 +376,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(404, {"error": "Не найдено"})
         try:
             data = data_reader(query)
-            self._json(200, self._call(func, path, data))
+            with self.server.api_call():
+                result = self._call(func, path, data)
+            if not self.server.stopping.is_set():
+                self._json(200, result)
         except _Unauthorized:
             self._json(401, {"error": "Войдите заново"})
         except Denied as error:
@@ -367,16 +455,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             user = self._session()
             if user is None:
                 raise _Unauthorized()
-            path = archive.resolve(self.panel.get_root(), key)
-            playable = os.path.splitext(path)[1].lower() in archive.PLAYABLE
+            playable = os.path.splitext(key)[1].lower() in archive.PLAYABLE
             auth.require(user, "download" if download or not playable else "view")
+            with _open_archive(self.panel, query.get("archive_id")) as directory:
+                path = archive.resolve(directory, key)
+                with open(path, "rb") as source:
+                    return self._send_file(user, source, key, download or not playable)
         except _Unauthorized:
             return self._json(401, {"error": "Войдите заново"})
         except Denied as error:
             return self._json(403, {"error": str(error)})
+        except Invalid as error:
+            return self._json(400, {"error": str(error)})
         except (FileNotFoundError, TypeError):
             return self._json(404, {"error": "Файл не найден"})
-        size = os.path.getsize(path)
+
+    def _send_file(self, user, source, key, download):
+        size = os.fstat(source.fileno()).st_size
         start, end, status = 0, size - 1, 200
         match = RANGE_RE.match(self.headers.get("Range", ""))
         if match and (match.group(1) or match.group(2)):
@@ -398,20 +493,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         extra = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
         if status == 206:
             extra["Content-Range"] = f"bytes {start}-{end}/{size}"
-        if download or not playable:
-            name = urllib.parse.quote(os.path.basename(path))
+        if download:
+            name = urllib.parse.quote(os.path.basename(key))
             extra["Content-Disposition"] = f"attachment; filename*=UTF-8''{name}"
-        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        ctype = mimetypes.guess_type(key)[0] or "application/octet-stream"
+        source.seek(start)
         self._headers(status, ctype, end - start + 1, extra)
-        with open(path, "rb") as f:
-            f.seek(start)
-            left = end - start + 1
-            while left > 0:
-                chunk = f.read(min(CHUNK, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+        left = end - start + 1
+        while left > 0:
+            chunk = source.read(min(CHUNK, left))
+            if not chunk:
+                self.close_connection = True
+                break
+            self.wfile.write(chunk)
+            left -= len(chunk)
 
     def _zip(self):
         try:
@@ -421,11 +516,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise _Unauthorized()
             auth.require(user, "download")
             keys = data.get("keys")
-            root = self.panel.get_root()
             if not isinstance(keys, list) or not keys:
                 raise Invalid("Не выбраны файлы")
-            for key in keys:
-                archive.resolve(root, key)
+            with _open_archive(self.panel, data.get("archive_id")) as root:
+                for key in keys:
+                    archive.resolve(root, key)
+                return self._send_zip(user, root, keys)
         except _Unauthorized:
             return self._json(401, {"error": "Войдите заново"})
         except Denied as error:
@@ -434,23 +530,78 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(400, {"error": str(error)})
         except (FileNotFoundError, TypeError):
             return self._json(404, {"error": "Файл не найден"})
+
+    def _send_zip(self, user, root, keys):
         conn = db.connect()
         try:
             audit.record(conn, user.login, self.ip, "zip", ", ".join(keys[:20]), f"файлов: {len(keys)}")
         finally:
             conn.close()
-        # Размер архива заранее неизвестен: отдаём потоком и закрываем соединение.
         self.close_connection = True
         self._headers(200, "application/zip", None, {
             "Content-Disposition": "attachment; filename=\"bestcam.zip\"",
-            "Cache-Control": "no-store", "Connection": "close"})
-        archive.zip_stream(root, keys, self.wfile)
+            "Cache-Control": "no-store", "Connection": "close", "Transfer-Encoding": "chunked"})
+        try:
+            archive.zip_stream(root, keys, _ChunkedWriter(self.wfile))
+        except OSError as error:
+            # Заголовки уже ушли. Обрыв потока сообщает браузеру, что ZIP неполный.
+            print(f"Веб-панель: передача ZIP прервана: {error}", flush=True)
+            return
+        self.wfile.write(b"0\r\n\r\n")
 
 
-class _TLSServer(http.server.ThreadingHTTPServer):
+class _PanelServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
-    # На Windows SO_REUSEADDR позволяет занять чужой порт — там не включаем.
     allow_reuse_address = os.name != "nt"
+
+    def server_activate(self):
+        self.stopping = threading.Event()
+        self._connections = set()
+        self._condition = threading.Condition()
+        self._calls = 0
+        super().server_activate()
+
+    @contextmanager
+    def api_call(self):
+        with self._condition:
+            if self.stopping.is_set():
+                raise _Unauthorized()
+            self._calls += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._calls -= 1
+                self._condition.notify_all()
+
+    def finish_request(self, request, client_address):
+        with self._condition:
+            if self.stopping.is_set():
+                return
+            self._connections.add(request)
+        try:
+            if isinstance(request, ssl.SSLSocket):
+                request.do_handshake()
+            super().finish_request(request, client_address)
+        finally:
+            with self._condition:
+                self._connections.discard(request)
+
+    def shutdown(self):
+        self.stopping.set()
+        with self._condition:
+            for connection in self._connections:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # Клиент уже отключился.
+            # На Windows поток чтения может ждать таймаута даже после shutdown.
+            # Перед сбросом базы достаточно завершить принятые операции API.
+            self._condition.wait_for(lambda: self._calls == 0)
+        super().shutdown()
+
+
+class _TLSServer(_PanelServer):
     request_timeout = 60
     # Потоки живут в процессе, который копирует архив: медленные клиенты из
     # интернета не должны исчерпать их. Лишние соединения сразу закрываются.
@@ -478,19 +629,11 @@ class _TLSServer(http.server.ThreadingHTTPServer):
 
     def finish_request(self, request, client_address):
         request.settimeout(self.request_timeout)
-        secure = self.ctx.wrap_socket(request, server_side=True)
-        try:
-            self.RequestHandlerClass(secure, client_address, self)
-        finally:
-            secure.close()
+        with self.ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as secure:
+            super().finish_request(secure, client_address)
 
     def handle_error(self, request, client_address):
         pass  # обрывы и неудачные рукопожатия из интернета — обычное дело
-
-
-class _RedirectServer(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = os.name != "nt"
 
 
 class _Redirect(http.server.BaseHTTPRequestHandler):
@@ -525,7 +668,7 @@ class WebPanel:
         return self._https.server_address[1] if self._https else None
 
     def _serve(self, server):
-        threading.Thread(target=server.serve_forever, daemon=True, name="web-panel").start()
+        threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True, name="web-panel").start()
         return server
 
     def _bind(self, port, ctx, host):
@@ -536,7 +679,7 @@ class WebPanel:
 
     def _bind_redirect(self, host):
         try:
-            redirect = _RedirectServer((host, 80), _Redirect)
+            redirect = _PanelServer((host, 80), _Redirect)
         except OSError as error:
             print(f"Веб-панель: перенаправление с порта 80 не запущено: {error}", flush=True)
             return None
@@ -579,6 +722,7 @@ class WebPanel:
     def stop(self):
         with self._lock:
             self._close()
+            self.sessions.revoke_all()
 
     def addresses(self):
         if not self.port:

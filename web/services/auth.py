@@ -119,12 +119,25 @@ class Sessions:
             user = users.get(conn, session[0])
         finally:
             conn.close()
-        # Отключение и сброс пароля администратором действуют сразу.
-        if user is None or not user.active or (user.must_change and user.password_hash != session[2]):
+        # Клиент мог пропустить и сброс, и последующую смену временного пароля.
+        if user is None or not user.active or user.password_hash != session[2]:
             self.logout(token)
             return None
-        session[2] = user.password_hash
         return user
+
+    def renew(self, token, password_hash):
+        """После смены пароля продолжает работу только сменивший его клиент."""
+        with self._lock:
+            session = self._sessions.pop(token, None)
+            if not session:
+                return ""
+            token = secrets.token_urlsafe(32)
+            self._sessions[token] = [session[0], self._clock(), password_hash]
+            return token
+
+    def revoke_all(self):
+        with self._lock:
+            self._sessions.clear()
 
     def logout(self, token):
         with self._lock:

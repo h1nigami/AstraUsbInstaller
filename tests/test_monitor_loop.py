@@ -144,18 +144,27 @@ class MonitorLoopTest(unittest.TestCase):
 
 
 class OfflineHoldTest(unittest.TestCase):
+    def test_device_present_at_first_poll_waits_for_release(self):
+        self._check_hold(at_start=True)
+
     def test_new_devices_held_then_released(self):
-        """В режиме ожидания офлайн-обновления новые флешки не уходят в
-        бэкап (watcher забирает их сам); после снятия hold — обрабатываются."""
+        self._check_hold(at_start=False)
+
+    def _check_hold(self, at_start):
         seen_devices = []
-        state = {"parts": {}}
+        polled = threading.Event()
+        polls = 0
 
         def fake_copy_task_linux(devname, mountpoint, progress_obj, task_id, progress_queue=None):
             seen_devices.append(devname)
             return (0, 0, 0)
 
         def fake_get_partitions():
-            return dict(state["parts"])
+            nonlocal polls
+            polls += 1
+            if polls >= 4:
+                polled.set()
+            return {"sda1": None} if at_start or polls > 1 else {}
 
         pq = queue.Queue()
         stop_event = threading.Event()
@@ -167,6 +176,9 @@ class OfflineHoldTest(unittest.TestCase):
             with mock.patch.object(um.platform, "system", return_value="Linux"), \
                  mock.patch.object(um, "MOUNT_BASE", mount_base), \
                  mock.patch.object(um, "DB_PATH", db_path), \
+                 mock.patch.object(um, "_CONFIG_PATH", os.path.join(data_dir, "config.json")), \
+                 mock.patch.object(um, "_get_filesystem_uuid", return_value=None), \
+                 mock.patch.object(um, "_cleanup_dead_mounts"), \
                  mock.patch.object(um, "_repair_archive_ownership"), \
                  mock.patch.object(um, "_get_linux_partitions", side_effect=fake_get_partitions), \
                  mock.patch.object(um, "copy_task_linux", fake_copy_task_linux):
@@ -176,9 +188,7 @@ class OfflineHoldTest(unittest.TestCase):
                         target=um.monitor_usb, args=(interval, stop_event, pq), daemon=True)
                     t.start()
                     try:
-                        time.sleep(0.2)
-                        state["parts"] = {"sda1": None}
-                        time.sleep(0.3)
+                        self.assertTrue(polled.wait(5), "Монитор не успел опросить устройства")
                         self.assertNotIn("sda1", seen_devices,
                                          "held device must not be submitted")
 
@@ -196,10 +206,6 @@ class OfflineHoldTest(unittest.TestCase):
                     um.set_offline_hold(False)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class BusGlitchTest(unittest.TestCase):
     """Дешёвый хаб при выдёргивании одного устройства передёргивает всю
     линейку. Разовая пропажа всех портов — сбой шины, а не десять
@@ -208,16 +214,24 @@ class BusGlitchTest(unittest.TestCase):
     def _run(self, gap_polls, bus_grace, swap_cards=False, started=None):
         interval = 0.05
         devs = ["sda1", "sdb1", "sdc1"]
-        present = list(devs)
-        polls = {"n": 0}
-        generation = {"n": 1}
+        polls = 0
+        generation = 1
 
         def fake_get_partitions():
-            polls["n"] += 1
-            return {d: None for d in present}
+            # Отсчитываем опросы после инициализации базы. На медленном диске
+            # первая линейка иначе успевала исчезнуть ещё до запуска монитора.
+            nonlocal polls, generation
+            polls += 1
+            if 6 < polls <= 6 + gap_polls:
+                return {}
+            if swap_cards and polls > 6 + gap_polls:
+                generation = 2
+            if polls >= 6 + gap_polls + 8:
+                stop_event.set()
+            return dict.fromkeys(devs)
 
         def fake_uuid(devpath):
-            return f"{devpath}-card{generation['n']}"
+            return f"{devpath}-card{generation}"
 
         def fake_copy_task_linux(devname, mountpoint, progress_obj, task_id, progress_queue=None):
             if started is not None:
@@ -235,21 +249,13 @@ class BusGlitchTest(unittest.TestCase):
                  mock.patch.object(um, "BUS_GLITCH_GRACE", bus_grace), \
                  mock.patch.object(um, "MOUNT_BASE", mount_base), \
                  mock.patch.object(um, "DB_PATH", os.path.join(data_dir, "d.db")), \
+                 mock.patch.object(um, "_CONFIG_PATH", os.path.join(data_dir, "config.json")), \
+                 mock.patch.object(um, "_cleanup_dead_mounts"), \
+                 mock.patch.object(um, "_repair_archive_ownership"), \
                  mock.patch.object(um, "_get_linux_partitions", side_effect=fake_get_partitions), \
                  mock.patch.object(um, "_get_filesystem_uuid", side_effect=fake_uuid), \
                  mock.patch.object(um, "copy_task_linux", fake_copy_task_linux):
-                t = threading.Thread(target=um.monitor_usb,
-                                     args=(interval, stop_event, pq), daemon=True)
-                t.start()
-                time.sleep(interval * 6)
-                present.clear()                      # вся линейка пропала разом
-                time.sleep(interval * gap_polls)
-                if swap_cards:
-                    generation["n"] = 2              # вставили другие карты
-                present.extend(devs)                 # шина вернулась целиком
-                time.sleep(interval * 8)
-                stop_event.set()
-                t.join(timeout=5)
+                um.monitor_usb(interval, stop_event, pq)
 
         removed = []
         while True:
@@ -277,3 +283,7 @@ class BusGlitchTest(unittest.TestCase):
         self.assertEqual(sorted(removed), ["sda1", "sdb1", "sdc1"])
         for dev in ("sda1", "sdb1", "sdc1"):
             self.assertEqual(started.count(dev), 2, f"{dev}: новая карта не выгружена")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

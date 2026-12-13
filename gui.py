@@ -12,6 +12,7 @@ import time
 import threading
 import traceback
 import tkinter as tk
+from contextlib import closing
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from datetime import datetime, timedelta
 
@@ -300,25 +301,17 @@ class App:
         conn.close()
 
         self._web = WebPanel(on_settings_changed=lambda changed: self.root.after(0, self._on_web_settings, changed))
+        self._web_lifecycle = threading.Lock()
+        self._reset_in_progress = False
+        self._web_db_ready = False
         self._web_status = tk.StringVar(value="Веб-панель: запуск...")
-        try:
-            conn = web_db.connect()
-            try:
-                web_db.migrate(conn)
-                exit_password = _get_exit_password()
-                if exit_password:
-                    web_auth.ensure_admin(conn, exit_password)
-            finally:
-                conn.close()
-        except sqlite3.Error as error:
-            print(f"Веб-панель: база недоступна: {error}", flush=True)
 
         self._build_ui()
         self.root.bind_all("<Button>", self._touch_activity, add=True)
         self.root.bind_all("<Key>", self._touch_activity, add=True)
         self._poll_queue()
+        self._prepare_web()
         self._start_monitor()
-        self._start_web()
         self._start_update_status_watch()
         self._check_lock_timeout()
         if self._cleanup_enabled:
@@ -512,6 +505,8 @@ class App:
             self._last_activity = time.time()
             if idx != self._last_tab:
                 self._animate_tab_switch()
+            if idx == self.nb.index(self._web_tab):
+                self._refresh_web_users()
             self._last_tab = idx
             return
         self._unlock_in_progress = True
@@ -522,6 +517,8 @@ class App:
                 self._last_activity = time.time()
                 self.nb.select(idx)
                 self._last_tab = idx
+                if idx == self.nb.index(self._web_tab):
+                    self._refresh_web_users()
         finally:
             self._unlock_in_progress = False
 
@@ -1354,6 +1351,8 @@ class App:
         threading.Thread(target=_do, daemon=True).start()
 
     def _confirm_factory_reset(self):
+        if self._reset_in_progress:
+            return
         if _is_busy(self.workers_data):
             messagebox.showwarning(
                 "Занято",
@@ -1362,15 +1361,20 @@ class App:
             return
         if not messagebox.askyesno(
                 "Заводской сброс",
-                "Удалить все устройства, историю выгрузок, файлы архива, пароль и настройки?\n\n"
+                "Удалить устройства, историю выгрузок, файлы архива, отметки, сотрудников, "
+                "пользователей панели, пароль и настройки?\n\n"
+                "Журнал действий сохранится. Веб-панель будет выключена.\n\n"
                 "Действие необратимо. После сброса программа перезапустится.",
                 parent=self.root):
             return
+        self._reset_in_progress = True
         self._reset_status_var.set("Сброс...")
 
         def _do():
             try:
-                result = factory_reset(config_path=CONFIG_PATH)
+                with self._web_lifecycle:
+                    self._web.stop()
+                    result = factory_reset(config_path=CONFIG_PATH)
             except (OSError, sqlite3.Error) as e:
                 print(f"Заводской сброс не выполнен: {e}", flush=True)
                 self.root.after(0, self._finish_factory_reset, None, str(e))
@@ -1383,6 +1387,8 @@ class App:
 
     def _finish_factory_reset(self, result, error):
         if error is not None:
+            self._reset_in_progress = False
+            self._start_web()
             self._reset_status_var.set("")
             messagebox.showerror("Ошибка", error, parent=self.root)
             return
@@ -1411,16 +1417,18 @@ class App:
         )
         if not new_path:
             return
-        # Системный диск не может быть назначением архива.
-        if not ensure_dest_marker(new_path):
-            messagebox.showerror(
-                "Ошибка",
-                f"Папка недоступна для архива:\n{new_path}\n\n"
-                "Выберите папку на отдельном подключённом диске. "
-                "Запись архива на системный диск запрещена.")
+        try:
+            with usb_monitor.operation_guard(exclusive=True):
+                if not ensure_dest_marker(new_path):
+                    raise OSError(f"Папка недоступна для архива:\n{new_path}\n\n"
+                                  "Выберите папку на отдельном подключённом диске. "
+                                  "Запись архива на системный диск запрещена.")
+                saved = _update_config(describe_dest_path(new_path), remove_keys=(
+                    "backup_dest", "backup_mount_relpath", "backup_fs_uuid", "backup_device_serial"))
+        except OSError as error:
+            messagebox.showerror("Ошибка", str(error), parent=self.root)
             return
-        if not _update_config(describe_dest_path(new_path), remove_keys=(
-                "backup_dest", "backup_mount_relpath", "backup_fs_uuid", "backup_device_serial")):
+        if not saved:
             messagebox.showerror("Ошибка", CONFIG_ERROR, parent=self.root)
             return
         self.backup_dest_var.set(new_path)
@@ -1523,7 +1531,8 @@ class App:
                       f"станция остановлена оператором", flush=True)
                 dlg.destroy()
                 self.stop_event.set()
-                self._web.stop()
+                with self._web_lifecycle:
+                    self._web.stop()
                 self.root.destroy()
             else:
                 err_var.set("Неверный пароль")
@@ -1937,7 +1946,9 @@ class App:
         label = self._device_label(dev_id)
         conn = self._get_db()
         try:
-            conn.execute("UPDATE devices SET person = ? WHERE id = ?", (person, int(dev_id)))
+            conn.execute("""UPDATE devices SET person = ?,
+                            employee_id = CASE WHEN person = ? THEN employee_id END
+                            WHERE id = ?""", (person, person, int(dev_id)))
             conn.commit()
             print(f"Устройство {dev_id}: закреплено за «{person}»", flush=True)
             messagebox.showinfo("Готово", f"{label} назначен на {person or '(не указан)'}")
@@ -2211,28 +2222,58 @@ class App:
 
     # --- Веб-панель ----------------------------------------------------------
 
+    def _prepare_web(self):
+        if self.stop_event.is_set():
+            return
+        try:
+            with closing(web_db.connect()) as conn:
+                web_db.migrate(conn)
+                exit_password = _get_exit_password()
+                if exit_password:
+                    web_auth.ensure_admin(conn, exit_password)
+        except usb_monitor.StationBusy:
+            self._web_status.set("Веб-панель ждёт окончания установки")
+            self.root.after(1000, self._prepare_web)
+            return
+        except (OSError, sqlite3.Error) as error:
+            text = f"Веб-панель не запущена. База недоступна: {error}"
+            print(text, flush=True)
+            self._web_status.set(text)
+            return
+        self._web_db_ready = True
+        self._refresh_web_users()
+        self._start_web()
+
     def _start_web(self):
         """Запустить или перезапустить панель по config.json (в фоне: сертификат создаётся небыстро)."""
+        if not self._web_db_ready:
+            return
+
         def run():
-            cfg = web_settings.current()
-            if not cfg["web_enabled"]:
-                self._web.stop()
-                text = "Веб-панель выключена"
-            else:
-                try:
-                    cert, key = ((cfg["web_cert"], cfg["web_key"]) if cfg["web_cert"] or cfg["web_key"]
-                                 else web_tls.ensure_self_signed(WEB_CERT_DIR))
-                    self._web.restart(cfg["web_port"], cert, key, host="")
-                    text = self._web_running_text()
-                except Exception as error:  # noqa: BLE001 — станция работает и без панели
-                    print(f"Веб-панель не запущена: {error}", flush=True)
-                    text = (f"Веб-панель не запущена: {error}"
-                            + (f". Работает прежний порт {self._web.port}" if self._web.port else ""))
+            with self._web_lifecycle:
+                if self._reset_in_progress or self.stop_event.is_set():
+                    return
+                text = self._apply_web_server_settings()
             try:
                 self.root.after(0, self._web_status.set, text)
             except (tk.TclError, RuntimeError):
                 pass
         threading.Thread(target=run, daemon=True).start()
+
+    def _apply_web_server_settings(self):
+        cfg = web_settings.current()
+        if not cfg["web_enabled"]:
+            self._web.stop()
+            return CONFIG_ERROR if cfg.get("_config_unreadable") else "Веб-панель выключена"
+        try:
+            cert, key = ((cfg["web_cert"], cfg["web_key"]) if cfg["web_cert"] or cfg["web_key"]
+                         else web_tls.ensure_self_signed(WEB_CERT_DIR))
+            self._web.restart(cfg["web_port"], cert, key, host="")
+            return self._web_running_text()
+        except Exception as error:  # noqa: BLE001
+            print(f"Веб-панель не запущена: {error}", flush=True)
+            return (f"Веб-панель не запущена: {error}"
+                    + (f". Работает прежний порт {self._web.port}" if self._web.port else ""))
 
     def _web_running_text(self):
         text = "Веб-панель работает: " + (", ".join(self._web.addresses()) or f"порт {self._web.port}")
@@ -2274,6 +2315,9 @@ class App:
 
     def _web_call(self, func, *args, ok=None):
         """Выполнить действие сервиса панели от имени станции и показать результат."""
+        if not self._web_db_ready:
+            messagebox.showwarning("Веб-панель", self._web_status.get())
+            return None
         try:
             conn = web_db.connect()
             try:
@@ -2293,6 +2337,7 @@ class App:
     def _build_web_tab(self, nb):
         C = self.C
         tab = ttk.Frame(nb)
+        self._web_tab = tab
         nb.add(tab, text="Веб-панель")
         top = ttk.LabelFrame(tab, text="Доступ из браузера", padding=10)
         top.pack(fill="x", padx=10, pady=(8, 4))
@@ -2335,7 +2380,6 @@ class App:
         self._web_users_tree.bind("<Double-1>", lambda _e: self._edit_selected_web_user())
         self._web_users = {}
         self._load_web_form()
-        self._refresh_web_users()
 
     def _load_web_form(self):
         cfg = web_settings.current()
@@ -2383,6 +2427,8 @@ class App:
         self._apply_web_changes({"web_cert": "", "web_key": ""})
 
     def _refresh_web_users(self):
+        if not self._web_db_ready:
+            return
         users = self._web_call(web_users.list_users) or []
         tree = self._web_users_tree
         tree.delete(*tree.get_children())
@@ -2399,7 +2445,11 @@ class App:
         if not selected:
             messagebox.showinfo("Веб-панель", "Выберите пользователя в списке")
             return
-        self._web_user_dialog(self._web_users[selected[0]])
+        user_id = self._web_users[selected[0]].id
+        self._refresh_web_users()
+        user = next((u for u in self._web_users.values() if u.id == user_id), None)
+        if user is not None:
+            self._web_user_dialog(user)
 
     def _web_user_dialog(self, user):
         C = self.C
@@ -2429,9 +2479,10 @@ class App:
         for n, (code, title) in enumerate(PERMISSIONS.items()):
             perms[code] = tk.BooleanVar(value=(code in user.permissions) if user else code == "view")
             ttk.Checkbutton(box, text=title, variable=perms[code]).grid(row=n // 2, column=n % 2, sticky="w", padx=4)
-        active_var = tk.BooleanVar(value=user.active if user else True)
-        ttk.Checkbutton(body, text="Учётная запись активна", variable=active_var).grid(
-            row=len(fields) + 1, column=0, columnspan=2, sticky="w")
+        if user is not None:
+            active_var = tk.BooleanVar(value=user.active)
+            ttk.Checkbutton(body, text="Учётная запись активна", variable=active_var).grid(
+                row=len(fields) + 1, column=0, columnspan=2, sticky="w")
 
         def save():
             chosen = [code for code, var in perms.items() if var.get()]
@@ -2440,7 +2491,7 @@ class App:
                                       pass_var.get(), chosen)
             else:
                 done = self._web_call(web_users.update_user, "local", user.id, name_var.get().strip(), chosen,
-                                      bool(active_var.get()))
+                                      bool(active_var.get()), user.public())
             if done:
                 dlg.destroy()
                 self._refresh_web_users()
