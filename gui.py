@@ -2161,11 +2161,13 @@ class App:
     def _refresh_workers(self):
         rows = _tile_rows(self.workers_data)
         tracked = set(rows)
-        for port in self.ports:
+        for index, port in enumerate(self.ports):
             did = port["device_id"]
-            if did is not None and did not in tracked:
+            # Гаснет и плитка отключённого, и плитка, чей регистратор переезжает в другое гнездо.
+            if did is not None and (did not in tracked or self.port_assignment.get(did) != index):
                 port["device_id"] = None
-                self.port_assignment.pop(did, None)
+                if did not in tracked:
+                    self.port_assignment.pop(did, None)
                 port["preview"].configure(text="Простой", bg=self.C["accent"])
                 port["status"].configure(text="Нет передачи данных")
 
