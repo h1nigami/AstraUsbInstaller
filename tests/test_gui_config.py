@@ -287,6 +287,18 @@ class GuiConfigTest(unittest.TestCase):
         self.assertEqual(app.port_assignment[5], 0)
         self.assertEqual(app.workers_data[7]["port"], "1-8.2.2")
 
+    def test_tile_moved_to_bound_bay_leaves_old_bay(self):
+        # Так перекладывает плитку выбор разъёма: регистратор теряет гнездо и
+        # перерисовывается. Старое гнездо должно освободиться, а не остаться копией.
+        app = self._bay_app(10)
+        app.progress_queue.put((7, "7", "done", 1, 1, "Готово", "usb:1-8.2.2"))
+        app._poll_queue()
+        self.assertEqual(app.port_assignment[7], 0)
+        app._bay_ports = {"1-8.2.2": 9}
+        app.port_assignment.pop(7)
+        app._refresh_workers()
+        self.assertEqual([i for i, p in enumerate(app.ports) if p["device_id"] == 7], [8])
+
     def test_late_worker_error_lands_on_existing_tile(self):
         # Сбой после определения номера приходит без номера, только с именем
         # устройства. Вторая плитка не нужна: краснеть должна та, что зависла.
