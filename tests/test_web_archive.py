@@ -73,6 +73,16 @@ class ArchiveTest(WebDb):
         self.assertEqual([r["path"] for r in got["r"]], [r["path"] for r in web])
         self.assertEqual(len(web), 3)
 
+    def test_recording_time_comes_from_recorder_file_name(self):
+        # Скопировали 14 декабря, а записан ролик 3 ноября: так и сказано в имени файла.
+        name = "A11_0000002_000001_20261103142507_0001.mp4"
+        _touch(os.path.join(self.root, "Device2", "DCIM", name), datetime(2026, 12, 14, 9, 0))
+        q = archive.Query(date_from="2026-11-03", date_to="2026-11-03")
+        found = archive.search_files(self.conn, ADMIN, self.root, q)
+        self.assertEqual([(r["filename"], r["mtime"]) for r in found], [(name, "2026-11-03T14:25:07")])
+        self.assertEqual(archive.search_files(
+            self.conn, ADMIN, self.root, archive.Query(date_from="2026-12-14", date_to="2026-12-14")), [])
+
     def test_search_matches_gui_rules(self):
         q = archive.Query(date_from="2026-12-10", date_to="2026-12-10")
         self.assertEqual(self.keys(archive.search_files(self.conn, ADMIN, self.root, q)),

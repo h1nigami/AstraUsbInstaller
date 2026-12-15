@@ -1327,6 +1327,20 @@ def _id_from_latest_log(mountpoint):
     return None
 
 
+def recording_time(name):
+    """Начало записи из имени файла регистратора ``A11_<ID>_<N>_ГГГГММДДччммсс_<N>``, иначе None."""
+    parts = os.path.splitext(name)[0].split("_")
+    if (len(parts) < 5 or not parts[0].isascii() or not parts[0].isalnum()
+            or not parts[1].isascii() or not parts[1].isdigit()
+            or not parts[2].isascii() or not parts[2].isdigit()
+            or not parts[4].isascii() or not parts[4].isdigit()):
+        return None
+    try:
+        return datetime.strptime(parts[3], "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+
+
 def _id_from_latest_recording(mountpoint):
     dcim = os.path.join(mountpoint, "DCIM")
     if not os.path.isdir(dcim):
@@ -1337,16 +1351,10 @@ def _id_from_latest_recording(mountpoint):
         for name in files:
             if os.path.splitext(name)[1].lower() not in VIDEO_EXTS:
                 continue
+            when = recording_time(name)
+            if when is None:
+                continue
             parts = os.path.splitext(name)[0].split("_")
-            if (len(parts) < 5 or not parts[0].isascii() or not parts[0].isalnum()
-                    or not parts[1].isascii() or not parts[1].isdigit()
-                    or not parts[2].isascii() or not parts[2].isdigit()
-                    or not parts[4].isascii() or not parts[4].isdigit()):
-                continue
-            try:
-                when = datetime.strptime(parts[3], "%Y%m%d%H%M%S")
-            except ValueError:
-                continue
             key = (when, int(parts[4]))
             val = _positive_id(parts[1])
             if val is not None:

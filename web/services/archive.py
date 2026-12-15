@@ -83,7 +83,10 @@ def _matches(conn, root, q, cancelled):
                     continue
                 if not stat.S_ISREG(info.st_mode):
                     continue
-                iso = datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")
+                # Время записи регистратор пишет в имя файла. Время изменения
+                # остаётся запасным вариантом для файлов с другими именами.
+                when = usb_monitor.recording_time(filename) or datetime.fromtimestamp(info.st_mtime)
+                iso = when.isoformat(timespec="seconds")
                 if date_from and iso < date_from or date_to and iso > date_to:
                     continue
                 yield {"key": key, "path": full, "filename": filename, "ext": ext,
