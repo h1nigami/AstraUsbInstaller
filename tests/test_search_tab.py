@@ -1,7 +1,6 @@
 """Поиск и выгрузка во вкладке «Поиск» без создания окна."""
 
 import os
-import sqlite3
 import sys
 import tempfile
 import types
@@ -13,6 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import usb_monitor as um
+from tests.test_web_repositories import WebDb
 
 try:
     import gui as gui_mod
@@ -30,32 +30,28 @@ def _touch(path, when):
 
 
 @unittest.skipUnless(_HAS_TK, "tkinter is not installed in this environment")
-class SearchWorkerTest(unittest.TestCase):
+class SearchWorkerTest(WebDb):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dev_dir = os.path.join(self.tmp.name, "Device7")
-        os.makedirs(self.dev_dir)
-        _touch(os.path.join(self.dev_dir, "old.mp4"), datetime(2026, 10, 5, 12, 0))
-        _touch(os.path.join(self.dev_dir, "in.mp4"), datetime(2026, 10, 11, 15, 30))
-        _touch(os.path.join(self.dev_dir, "new.mp4"), datetime(2026, 10, 13, 9, 0))
-        self.db = os.path.join(self.tmp.name, "devices.db")
-        conn = sqlite3.connect(self.db)
-        conn.execute("CREATE TABLE devices (id INTEGER, serial TEXT, person TEXT, name TEXT)")
-        conn.execute("CREATE TABLE backups (device_id INTEGER, dest_path TEXT, started_at TEXT)")
-        conn.execute("INSERT INTO devices VALUES (7, 's', 'Иванов', '')")
-        # Сеансы и за период, и после него: архив папки общий для всех сеансов.
-        for started in ("2026-10-11T16:00:00", "2026-10-13T10:00:00"):
-            conn.execute("INSERT INTO backups VALUES (7, ?, ?)", (self.dev_dir, started))
-        conn.commit()
-        conn.close()
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = os.path.join(tmp.name, "arch")
+        dev_dir = os.path.join(root, "Device7")
+        os.makedirs(dev_dir)
+        _touch(os.path.join(dev_dir, "old.mp4"), datetime(2026, 10, 5, 12, 0))
+        _touch(os.path.join(dev_dir, "in.mp4"), datetime(2026, 10, 11, 15, 30))
+        _touch(os.path.join(dev_dir, "new.mp4"), datetime(2026, 10, 13, 9, 0))
+        self.add_device(7, "Иванов")
+        allowed = mock.patch.object(um, "_require_archive_device")
+        allowed.start()
+        self.addCleanup(allowed.stop)
+        self.assertTrue(um.ensure_dest_marker(root))
+        um.update_config({"backup_dest": root})
 
     def _search(self, dt_from, dt_to):
         got = {}
         fake = types.SimpleNamespace(
-            _get_db=lambda: sqlite3.connect(self.db),
+            _get_db=um._connect,
             _apply_search_results=None,
             _search_gen=1,
             root=types.SimpleNamespace(after=lambda _ms, _fn, results, _gen: got.update(r=results)),
