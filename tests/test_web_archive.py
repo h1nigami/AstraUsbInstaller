@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import tempfile
+import types
 import unittest
 import zipfile
 from unittest import mock
@@ -56,6 +57,21 @@ class ArchiveTest(WebDb):
 
     def keys(self, results):
         return sorted(r["key"] for r in results)
+
+    def test_station_search_finds_what_panel_finds(self):
+        try:
+            import gui
+        except Exception:
+            self.skipTest("tkinter is not installed in this environment")
+        got = {}
+        fake = types.SimpleNamespace(
+            _get_db=um._connect, _search_gen=1, _apply_search_results=None,
+            root=types.SimpleNamespace(after=lambda _ms, _fn, results, _gen: got.update(r=results)))
+        params = {"dt_from": "", "dt_to": "", "dev_id": 1, "person": "", "filetype": "Все", "filename": ""}
+        gui.App._search_worker(fake, params, 1)
+        web = archive.search_files(self.conn, ADMIN, self.root, archive.Query(device_id=1))
+        self.assertEqual([r["path"] for r in got["r"]], [r["path"] for r in web])
+        self.assertEqual(len(web), 3)
 
     def test_search_matches_gui_rules(self):
         q = archive.Query(date_from="2026-12-10", date_to="2026-12-10")

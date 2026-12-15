@@ -20,14 +20,14 @@ from usb_monitor import monitor_usb, DB_PATH, _init_db, DEST_BASE, get_dest_base
 from usb_monitor import _archive_path_allowed, _copy_archive_file, _log_once, dest_available
 import updater
 
-from usb_monitor import IMAGE_EXTS, DOC_EXTS
+from usb_monitor import IMAGE_EXTS
 from web import tls as web_tls
 from web.models.bay import BayState
 from web.models.user import PERMISSIONS, User
 from web.repositories import db as web_db
 from web.server import WebPanel
 from web.services import Denied as WebDenied, Invalid as WebInvalid
-from web.services import audit as web_audit, auth as web_auth, bays as web_bays, settings as web_settings
+from web.services import archive as web_archive, audit as web_audit, auth as web_auth, bays as web_bays, settings as web_settings
 from web.services import users as web_users
 
 try:
@@ -1604,92 +1604,20 @@ class App:
         results = []
         if gen != self._search_gen:
             return
+        # Те же правила, что у веб-панели: обходится текущий архив, а не папки из истории сеансов.
+        q = web_archive.Query(text=p["filename"], device_id=p["dev_id"], person=p["person"],
+                              date_from=p["dt_from"] or "", date_to=p["dt_to"] or "",
+                              kind=p["filetype"])
         try:
-            conn = self._get_db()
-            try:
-                # Период сверяется с датой файла, а не сеанса: dest_path — это
-                # вся папка DeviceN, и файлы в ней накоплены за все сеансы.
-                sql = """
-                    SELECT DISTINCT d.id, d.person, d.name, b.dest_path
-                    FROM backups b
-                    JOIN devices d ON d.id = b.device_id
-                    WHERE 1=1
-                """
-                params = []
-                if p["dev_id"] is not None:
-                    sql += " AND d.id = ?"
-                    params.append(p["dev_id"])
-                if p["person"]:
-                    sql += " AND d.person = ?"
-                    params.append(p["person"])
-                sessions = conn.execute(sql, params).fetchall()
-            finally:
-                conn.close()
-
-            ft = p["filetype"]
-            fn_filter = p["filename"]
-
-            seen_paths = set()
-            seen_dirs = set()
-            for dev_id, person, dev_name, dest_path in sessions:
-                if gen != self._search_gen:
-                    return
-                if not dest_path:
-                    continue
-                directory = os.path.normcase(os.path.abspath(dest_path))
-                if directory in seen_dirs:
-                    continue
-                seen_dirs.add(directory)
-                if not os.path.isdir(dest_path):
-                    continue
-                for root, _dirs, files in os.walk(dest_path):
-                    if gen != self._search_gen:
-                        return
-                    for fname in files:
-                        if gen != self._search_gen:
-                            return
-                        ext = os.path.splitext(fname)[1].lower()
-                        if ft == "Фото" and ext not in IMAGE_EXTS:
-                            continue
-                        if ft == "Видео" and ext not in VIDEO_EXTS:
-                            continue
-                        if ft == "Документы" and ext not in DOC_EXTS:
-                            continue
-                        if fn_filter and fn_filter not in fname.lower():
-                            continue
-                        fpath = os.path.join(root, fname)
-                        if fpath in seen_paths:
-                            continue
-                        seen_paths.add(fpath)
-                        try:
-                            mtime = os.path.getmtime(fpath)
-                            fsize = os.path.getsize(fpath)
-                        except OSError:
-                            continue
-                        file_dt = datetime.fromtimestamp(mtime)
-                        file_iso = file_dt.isoformat(timespec="seconds")
-                        if p["dt_from"] and file_iso < p["dt_from"]:
-                            continue
-                        if p["dt_to"] and file_iso > p["dt_to"]:
-                            continue
-                        dt_str = file_dt.strftime("%d.%m.%Y %H:%M")
-                        results.append({
-                            "path": fpath,
-                            "filename": fname,
-                            "ext": ext,
-                            "size": fsize,
-                            "device": _short_device_label(dev_id, dev_name),
-                            "person": person or "",
-                            "datetime": dt_str,
-                        })
-                        if len(results) >= 500:
-                            break
-                    if len(results) >= 500:
-                        break
-                if len(results) >= 500:
-                    break
+            with closing(self._get_db()) as conn:
+                found = web_archive.search_files(conn, STATION_USER, get_dest_base(), q,
+                                                 cancelled=lambda: gen != self._search_gen)
+            results = [dict(r, datetime=datetime.fromisoformat(r["mtime"]).strftime("%d.%m.%Y %H:%M"))
+                       for r in found]
         except (sqlite3.Error, OSError, ValueError) as e:
             print(f"Ошибка поиска: {e}", flush=True)
+        if gen != self._search_gen:
+            return
 
         try:
             self.root.after(0, self._apply_search_results, results, gen)

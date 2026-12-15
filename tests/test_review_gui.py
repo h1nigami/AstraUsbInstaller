@@ -33,21 +33,6 @@ class ReviewGuiTest(unittest.TestCase):
         self.assertFalse(hasattr(gui.App, '_toggle_safe_removal'))
         self.assertFalse(hasattr(gui.App, '_update_safe_removal_status'))
 
-    def test_search_walks_each_directory_once_and_cancels_stale(self):
-        app = gui.App.__new__(gui.App)
-        app.root = mock.Mock()
-        app._search_gen = 1
-        connection = mock.Mock()
-        connection.execute.return_value.fetchall.return_value = [(1, '', '', '/archive')] * 100
-        app._get_db = mock.Mock(return_value=connection)
-        params = dict(dt_from=None, dt_to=None, dev_id=None, person='', filetype='', filename='absent')
-        with mock.patch.object(gui.os.path, 'isdir', return_value=True), mock.patch.object(gui.os, 'walk', return_value=[]) as walk:
-            app._search_worker(params, 1)
-            self.assertEqual(walk.call_count, 1)
-            walk.reset_mock()
-            app._search_worker(params, 0)
-            walk.assert_not_called()
-
     def test_reset_error_survives_deferred_callback(self):
         for error in (OSError('disk unavailable'), gui.sqlite3.DatabaseError('database disk image is malformed')):
             with self.subTest(error=type(error).__name__):
@@ -91,23 +76,18 @@ class ReviewGuiTest(unittest.TestCase):
         callback(*args)
         self.assertIn('busy', app._cleanup_status_var.set.call_args.args[0])
 
-    def test_search_cancels_during_directory_walk(self):
+    def test_stale_search_result_is_dropped(self):
         app = gui.App.__new__(gui.App)
         app.root = mock.Mock()
         app._search_gen = 1
-        connection = mock.Mock()
-        connection.execute.return_value.fetchall.return_value = [(1, '', '', '/archive')]
-        app._get_db = mock.Mock(return_value=connection)
-        params = dict(dt_from=None, dt_to=None, dev_id=None, person='', filetype='', filename='absent')
-        visited = []
-        def walk(_):
-            yield '/archive', [], []
+        app._get_db = mock.Mock()
+        params = dict(dt_from=None, dt_to=None, dev_id=None, person='', filetype='', filename='')
+        def search(*_args, cancelled):
             app._search_gen = 2
-            yield '/archive/next', [], []
-            visited.append('stale work')
-        with mock.patch.object(gui.os.path, 'isdir', return_value=True), mock.patch.object(gui.os, 'walk', side_effect=walk):
+            self.assertTrue(cancelled())
+            return []
+        with mock.patch.object(gui.web_archive, 'search_files', side_effect=search):
             app._search_worker(params, 1)
-        self.assertEqual(visited, [])
         app.root.after.assert_not_called()
 
     def test_settings_tab_builds_with_broken_config(self):
