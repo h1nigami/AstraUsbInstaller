@@ -152,6 +152,22 @@ class CopyAndDeleteTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(dst, ".astra_id")))
             self.assertFalse(os.path.exists(os.path.join(dst, ".bestcam_id")))
 
+    def test_copied_video_keeps_recording_time(self):
+        # Архив, поиск и панель показывают дату файла: это должна быть дата записи, а не копирования.
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            recorded = datetime(2026, 11, 3, 14, 25, 7).timestamp()
+            for name, data in (("DCIM/a.mp4", b"v1"), ("b.mp4", b"v1")):
+                path = os.path.join(src, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(data)
+                os.utime(path, (recorded, recorded))
+            with open(os.path.join(dst, "b.mp4"), "wb") as f:
+                f.write(b"old")  # Изменённый файл копируется под новым именем.
+            self._copy(src, dst)
+            copies = [os.path.join(dst, "DCIM", "a.mp4"), os.path.join(dst, "b_20260630_120000.mp4")]
+            self.assertEqual([os.path.getmtime(p) for p in copies], [recorded, recorded])
+
     def test_identical_file_counts_as_backed_up(self):
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
             f1 = os.path.join(src, "clip.mov")
