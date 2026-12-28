@@ -173,9 +173,10 @@ class ServicesTest(WebDb):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(um, "_CONFIG_PATH", os.path.join(tmp, "config.json")):
             for bad in ({"backup_dest": "/x"}, {"web_port": 0}, {"web_port": 70000}, {"web_port": "443"},
-                        {"bay_count": 13}):
+                        {"bay_count": 25}):
                 with self.assertRaises(Invalid):
                     settings.write(self.conn, self.admin, "ip", bad)
+            self.assertEqual(settings.write(self.conn, self.admin, "ip", {"bay_count": 24}), {"bay_count"})
             import socket
             with socket.socket() as probe:  # свободный порт: 8443 может быть занят запущенной станцией
                 probe.bind(("", 0))

@@ -15,7 +15,7 @@ export function mount(view) {
       web_cert: el("input", { value: s.web_cert, placeholder: "Самоподписанный сертификат станции" }),
       web_key: el("input", { value: s.web_key, placeholder: "Ключ самоподписанного сертификата" }),
       web_external: el("input", { value: s.web_external, placeholder: "Например, 203.0.113.5 или cam.example.ru" }),
-      bay_count: el("input", { type: "number", min: 1, max: 12, value: s.bay_count }),
+      bay_count: el("input", { type: "number", min: 1, max: 24, value: s.bay_count }),
       lock_timeout_minutes: el("input", { type: "number", min: 0, max: 1440, value: s.lock_timeout_minutes }),
       auto_cleanup_enabled: el("input", { type: "checkbox", checked: s.auto_cleanup_enabled }),
       auto_cleanup_days: el("input", { type: "number", min: 1, max: 3650, value: s.auto_cleanup_days }),

@@ -97,8 +97,8 @@ class GuiConfigTest(unittest.TestCase):
 
     def test_bay_count_defaults_and_rejects_invalid_config_values(self):
         for cfg, expected in (({}, 10), ({"bay_count": 8}, 8),
-                              ({"bay_count": 1}, 1), ({"bay_count": 12}, 12),
-                              ({"bay_count": 0}, 10), ({"bay_count": 13}, 10),
+                              ({"bay_count": 1}, 1), ({"bay_count": 24}, 24),
+                              ({"bay_count": 0}, 10), ({"bay_count": 25}, 10),
                               ({"bay_count": "8"}, 10), ({"bay_count": None}, 10),
                               ({"bay_count": True}, 10), ({"bay_count": 8.5}, 10)):
             with self.subTest(cfg=cfg):
@@ -130,7 +130,7 @@ class GuiConfigTest(unittest.TestCase):
         gui_mod._save_config({"bay_count": 10})
         app = self._bay_app()
         ports = app.ports
-        for value in ("", "eight", "8.5", "0", "-1", "13"):
+        for value in ("", "eight", "8.5", "0", "-1", "25"):
             with self.subTest(value=value), mock.patch.object(gui_mod.messagebox, "showwarning"):
                 app._bay_count_var.get.return_value = value
                 app._save_bay_count()
@@ -369,6 +369,21 @@ class GuiConfigTest(unittest.TestCase):
         root.update()
         self.assertEqual(len(app.ports), 8)
         self.assertTrue(all(port["frame"].winfo_ismapped() for port in app.ports))
+        app._bay_count_var.set("24")
+        app._save_bay_count()
+        app.workers_data = {
+            1234560: {"device": "1234560", "state": "Копирование", "state_raw": "copying",
+                      "progress": "100% (128.0 ГБ / 128.0 ГБ)"},
+            1234561: {"device": "1234561", "state": "Готово", "state_raw": "done",
+                      "message": "Готово: ID Иванов И. И.. Можно извлекать"}}
+        app._refresh_workers()
+        root.update()
+        self.assertEqual(app.ports[1]["status"].cget("text"), "Готово. Можно извлекать")
+        for port in app.ports[:3]:
+            for name in ("preview", "status"):
+                label = port[name]
+                self.assertGreaterEqual(label.winfo_height(), label.winfo_reqheight(), name)
+                self.assertGreaterEqual(label.winfo_width(), label.winfo_reqwidth(), label.cget("text"))
 
 
 @unittest.skipUnless(_HAS_TK, "tkinter is not installed in this environment")
