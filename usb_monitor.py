@@ -14,7 +14,7 @@ import stat
 import tempfile
 import traceback
 from contextlib import closing, contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 
 try:
@@ -29,7 +29,7 @@ MOUNT_BASE = "/mnt/usb_backup"
 # Ждём системное монтирование, чтобы не создать второе подключение FAT/exFAT
 # на запись. Без автомонтирования задержка ограничена этим интервалом.
 MOUNT_GRACE_SECONDS = float(os.environ.get("USB_MOUNT_GRACE", "4"))
-MAX_WORKERS = int(os.environ.get("USB_MAX_WORKERS", "10"))
+MAX_BAY_COUNT = 24
 # Сколько ждать возврата шины, когда из опроса разом пропали все устройства.
 # Дешёвый многопортовый хаб при выдёргивании одной карты передёргивает всю
 # линейку: порты пропадают на секунду-другую целиком. Человек так не делает —
@@ -742,6 +742,12 @@ def update_config(updates, remove_keys=(), path=None, repair=False):
             cfg.pop(key, None)
         cfg.update(updates)
         return _save_config(cfg, path, repair=repair)
+
+
+def _get_bay_count(cfg):
+    """Число гнёзд станции, оно же число потоков копирования."""
+    count = cfg.get("bay_count", 10)
+    return count if type(count) is int and 1 <= count <= MAX_BAY_COUNT else 10
 
 
 def _config_backup_dest():
@@ -2746,10 +2752,11 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
     if not _load_config().get("_config_unreadable") and _archive_path_allowed(archive_root):
         _repair_archive_ownership(archive_root)
 
-    print(f"Станция запущена: {system}, потоков {MAX_WORKERS}, база {DB_PATH}", flush=True)
+    workers = _get_bay_count(_load_config())
+    print(f"Станция запущена: {system}, потоков {workers}, база {DB_PATH}", flush=True)
     print("Ожидание USB-устройств (Ctrl+C — остановить)", flush=True)
 
-    executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
+    executor = ThreadPoolExecutor(max_workers=workers)
     active = {}  # dev → future
     submit = _make_submit_fn(progress_queue)
 
@@ -2815,6 +2822,18 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
             done = [dev for dev, f in active.items() if f.done()]
             for dev in done:
                 active.pop(dev)  # ошибки воркера уже записал и показал _run
+
+            cfg = _load_config()
+            if not cfg.get("_config_unreadable") and _get_bay_count(cfg) != workers:
+                workers = _get_bay_count(cfg)
+                print(f"  Число гнёзд изменено, потоков {workers}", flush=True)
+                # Начатые копии дорабатывают в старом пуле, ожидавшие уходят в новый.
+                executor.shutdown(wait=False, cancel_futures=True)
+                executor = ThreadPoolExecutor(max_workers=workers)
+                for dev in [dev for dev, f in active.items() if f.cancelled()]:
+                    active.pop(dev)
+                    with _operations_lock:
+                        _interrupted_devices.add(dev)
 
             # Отпущенный регистратор пропадает из опроса — это не отключение:
             # плитка «Готово» ждёт, пока его вынут на самом деле.
@@ -2937,6 +2956,7 @@ def monitor_usb(interval=2, stop_event=None, progress_queue=None):
         was_paused = _safe_removal
         set_safe_removal(True)
         executor.shutdown(wait=True)
+        wait(active.values())  # копии из пула, заменённого при смене числа гнёзд
         set_safe_removal(was_paused)
 
 

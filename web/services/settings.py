@@ -23,7 +23,7 @@ def _int(low, high):
 
 
 _VALID = {
-    "bay_count": _int(1, 12),
+    "bay_count": _int(1, usb_monitor.MAX_BAY_COUNT),
     "lock_timeout_minutes": _int(0, 1440),
     "auto_cleanup_enabled": lambda v: type(v) is bool,
     "auto_cleanup_days": _int(1, 3650),

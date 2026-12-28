@@ -70,7 +70,7 @@ class MonitorPauseTest(unittest.TestCase):
              mock.patch.object(um, 'DB_PATH', os.path.join(directory, 'db')), \
              mock.patch.object(um, '_safe_removal', False), \
              mock.patch.object(um, '_interrupted_devices', set()), \
-             mock.patch.object(um, 'MAX_WORKERS', 1), \
+             mock.patch.object(um, '_get_bay_count', return_value=1), \
              mock.patch.object(um.platform, 'system', return_value='Linux'), \
              mock.patch.object(um, '_init_db'), \
              mock.patch.object(um, '_config_backup_dest', return_value=None), \
@@ -82,6 +82,51 @@ class MonitorPauseTest(unittest.TestCase):
              mock.patch.object(um.time, 'sleep', side_effect=sleep):
             um.monitor_usb(stop_event=stop)
         self.assertEqual(counts, {'done': 1, 'paused': 2})
+
+    def test_workers_follow_bay_count_without_restart(self):
+        import os
+        stop = threading.Event()
+        release = threading.Event()
+        started = {'first': threading.Event(), 'second': threading.Event()}
+        calls = []
+        tick = [0]
+
+        def worker(dev, *args):
+            calls.append(dev)
+            started[dev].set()
+            release.wait(5)
+            um._worker_local.completed = True
+            return 1, 0, 0
+
+        def sleep(interval):
+            tick[0] += 1
+            if tick[0] == 1:
+                self.assertTrue(started['first'].wait(3))
+                self.assertFalse(started['second'].wait(0.2), 'одно гнездо: вторая карта ждёт')
+                self.assertTrue(um.update_config({'bay_count': 2}))
+            elif tick[0] == 3:
+                self.assertTrue(started['second'].wait(3), 'второе гнездо даёт второй поток')
+                release.set()
+                stop.set()
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(um, 'DB_PATH', os.path.join(directory, 'db')), \
+             mock.patch.object(um, '_CONFIG_PATH', os.path.join(directory, 'config.json')), \
+             mock.patch.object(um, '_safe_removal', False), \
+             mock.patch.object(um, '_interrupted_devices', set()), \
+             mock.patch.object(um.platform, 'system', return_value='Linux'), \
+             mock.patch.object(um, '_init_db'), \
+             mock.patch.object(um, 'get_dest_base', return_value=directory), \
+             mock.patch.object(um, '_archive_path_allowed', return_value=False), \
+             mock.patch.object(um, 'MOUNT_BASE', directory), \
+             mock.patch.object(um, '_get_linux_partitions', return_value={'first': None, 'second': None}), \
+             mock.patch.object(um, '_copy_task_linux', side_effect=worker), \
+             mock.patch.object(um.time, 'sleep', side_effect=sleep):
+            self.addCleanup(release.set)
+            self.assertTrue(um.update_config({'bay_count': 1}))
+            um.monitor_usb(stop_event=stop)
+            self.assertFalse(um._submitted_jobs)
+        self.assertEqual(calls, ['first', 'second'])
 
     def test_initially_paused_mounted_source_requires_system_eject(self):
         stop = threading.Event()

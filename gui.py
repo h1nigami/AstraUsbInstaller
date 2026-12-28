@@ -17,7 +17,7 @@ from tkinter import ttk, messagebox, simpledialog, filedialog
 from datetime import datetime, timedelta
 
 from usb_monitor import monitor_usb, DB_PATH, _init_db, DEST_BASE, get_dest_base, ensure_dest_marker, describe_dest_path, VIDEO_EXTS, cleanup_old_backup_videos, _format_size, _friendly_device_label, _short_device_label, format_filter_dt, read_version, touch_copying_marker, factory_reset, export_logs, update_log_location, set_offline_hold, _get_linux_partitions, _mount_device, _unmount, _is_dest_path, get_removable_drives
-from usb_monitor import _archive_path_allowed, _copy_archive_file, _log_once, dest_available
+from usb_monitor import MAX_BAY_COUNT, _get_bay_count, _archive_path_allowed, _copy_archive_file, _log_once, dest_available
 import updater
 
 from usb_monitor import IMAGE_EXTS
@@ -37,7 +37,6 @@ except ImportError:
     _HAVE_PIL = False
 
 POLL_MS = 200
-MAX_BAY_COUNT = 12
 # Сколько плитка ждёт возвращения устройства, прежде чем погаснуть.
 # Фиксированный срок тут не работает: после сбоя шины карты возвращаются
 # кто через десять секунд, кто через минуту — станция успевает опознать их
@@ -174,11 +173,6 @@ def _get_bay_ports(cfg):
     if not isinstance(ports, dict):
         return {}
     return {p: n for p, n in ports.items() if isinstance(p, str) and type(n) is int and n > 0}
-
-
-def _get_bay_count(cfg):
-    count = cfg.get("bay_count", 10)
-    return count if type(count) is int and 1 <= count <= MAX_BAY_COUNT else 10
 
 
 def _archive_disk_usage():
@@ -796,7 +790,7 @@ class App:
                 overflow.pack_forget()
         self._overflow_status.trace_add("write", show_overflow)
 
-        cols = min(self._bay_count, 4)
+        cols = min(self._bay_count, 4 if self._bay_count <= 12 else 6)
         for i in range(self._bay_count):
             r, c = divmod(i, cols)
             cell = tk.Frame(grid, bg=self.C["border"], bd=0)
@@ -824,6 +818,16 @@ class App:
             for widget in (title, preview, status):
                 widget.bind("<Button-1>", lambda _e, bay=i: self._choose_bay(bay))
             self.ports.append({"frame": cell, "preview": preview, "status": status, "device_id": None})
+
+        # На низком экране 24 плитки не вмещают обычный шрифт: строка состояния обрезалась.
+        def fit(event, rows=-(-self._bay_count // cols)):
+            compact = event.height / rows < 110
+            for port in self.ports:
+                port["preview"].configure(font=("Segoe UI", 12 if compact else 18, "bold"), pady=0 if compact else 1)
+                port["status"].configure(font=("Segoe UI", 8 if compact else 11), pady=0 if compact else 1,
+                                         anchor="w" if compact else "center")
+                port["status"].pack_configure(ipady=1 if compact else 8)
+        grid.bind("<Configure>", fit)
 
         self._refresh_workers()
 
@@ -2131,7 +2135,8 @@ class App:
             elif state == "Готово":
                 bg = self.C["accent_ok"]
                 preview_text = data["device"]
-                status_text = data.get("message", "Готово")
+                # Номер уже написан на плитке; без него и имени «Можно извлекать» помещается.
+                status_text = re.sub(r": ID .*?(?=\. Можно извлекать$|$)", "", data.get("message", "Готово"))
             elif state == "Ошибка":
                 bg = "#dc2626"
                 preview_text = data["device"]
